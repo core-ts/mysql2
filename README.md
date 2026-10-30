@@ -40,9 +40,9 @@ npm install mysql2 mysql2-core
              │                   │
             DB              Transaction
              │                   │
-        PoolManager        PoolConnectionManager
+        PoolManager     PoolConnectionManager
              │                   │
-            Pool            PoolConnection
+           Pool            PoolConnection
 ```
 
 ### DB and Transaction
@@ -55,8 +55,8 @@ interface Executor {
   param(i: number): string
   execute(sql: string, args?: any[], ctx?: any): Promise<number>
   executeBatch(statements: Statement[], requireFirstAffected?: boolean, ctx?: any): Promise<number>
-  query<T>(sql: string, args?: any[], m?: StringMap, bools?: Attribute[], ctx?: any): Promise<T[]>
-  queryOne<T>(sql: string, args?: any[], m?: StringMap, bools?: Attribute[], ctx?: any): Promise<T | null>
+  query<T>(sql: string, args?: any[], map?: StringMap, bools?: Attribute[], ctx?: any): Promise<T[]>
+  queryOne<T>(sql: string, args?: any[], map?: StringMap, bools?: Attribute[], ctx?: any): Promise<T | null>
   executeScalar<T>(sql: string, args?: any[], ctx?: any): Promise<T | null>
   count(sql: string, args?: any[], ctx?: any): Promise<number>
 }
@@ -107,7 +107,7 @@ This allows the SQL generation layer to be reused by implementations that requir
 The persistence helpers use `Attributes` to describe database fields:
 
 ```ts
-const attrs = {
+const attributes = {
   id: {
     key: true,
     type: "integer",
@@ -155,27 +155,6 @@ export interface Attribute {
 | `true`     | Database value used when a boolean is `true`                                |
 | `false`    | Database value used when a boolean is `false`                               |
 | `type`     | Describes the data type and supports metadata consumers                     |
-
-## Creating a Connection Pool
-
-```ts
-import { createPool } from "mysql2-core"
-
-const pool = createPool({
-  host: "localhost",
-  port: 3306,
-  database: "app",
-  user: "root",
-  password: "password",
-  connectionLimit: 10
-})
-```
-
-`createPool()` creates a `mysql2` pool with `rowsAsArray: true`.
-
-The library also supports the `max` option as an alias for `connectionLimit` when `connectionLimit` is not explicitly provided.
-
---- 
 
 ## Using `PoolManager`
 
@@ -265,7 +244,11 @@ is represented as:
 [
   {
     id: 1,
-    name: "John"
+    name: "Alice"
+  },
+  {
+    id: 2,
+    name: "Bob"
   }
 ]
 ```
@@ -556,7 +539,11 @@ The result becomes:
 [
   {
     id: 1,
-    name: "John"
+    name: "Alice"
+  },
+  {
+    id: 2,
+    name: "Bob"
   }
 ]
 ```
@@ -817,9 +804,9 @@ export interface User {
 export class UserRepository {
   constructor(private readonly db: DB) {}
 
-  async findById(id: number): Promise<User | null> {
+  findById(id: number): Promise<User | null> {
     return this.db.queryOne<User>(
-      `SELECT id, name, active FROM users WHERE id = ?`,
+      "SELECT id, name, active FROM users WHERE id = ?",
       [id],
       undefined,
       [
@@ -829,15 +816,19 @@ export class UserRepository {
       ]
     )
   }
-
-  async countActive(): Promise<number> {
+  countActive(): Promise<number> {
     return this.db.count(
       "SELECT COUNT(*) FROM users WHERE active = ?",
       [1]
     )
   }
-
-  async updateName(id: number, name: string): Promise<number> {
+  createUser(user: User): Promise<number> {
+    return this.db.execute(
+      "insert into users (id, name, active) values (?, ?, ?)",
+      [user.id, user.name, user.active ? 1 : 0]
+    )
+  }
+  updateName(id: number, name: string): Promise<number> {
     return this.db.execute(
       "UPDATE users SET name = ? WHERE id = ?",
       [name, id]
@@ -860,7 +851,7 @@ SQL Builder
 Statement
     │
     ▼
-mysql2
+ mysql2
 ```
 
 The high-level writers build on top of this:
@@ -1005,7 +996,7 @@ interface Statement {
 
 For example:
 
-```text
+```ts
 {
   query: "insert into users(id,name)values(?,?)",
   params: [1, "John"]
@@ -1584,7 +1575,6 @@ Example:
 
 ```typescript
 const checker = new MySQLChecker(pool.promise());
-
 const result = await checker.check();
 ```
 
@@ -1746,7 +1736,7 @@ const pool = mysql.createPool({
   database: "app",
 }).promise()
 
-const affected = await execute(
+const affectedRows = await execute(
   pool as any,
   "update users set name = ? where id = ?",
   ["John", 1],
@@ -1762,7 +1752,7 @@ For applications using the callback-oriented `mysql2` pool/connection types dire
 `buildToSave()` converts an object and its metadata into a SQL statement.
 
 ```ts
-const attrs = {
+const attributes = {
   id: {
     key: true,
     type: "integer",
@@ -1782,7 +1772,7 @@ const statement = buildToSave(
     active: true,
   },
   "users",
-  attrs,
+  attributes,
 )
 ```
 
@@ -1801,7 +1791,7 @@ When the key is missing, the operation becomes a normal insert.
 The `save()` helper combines statement generation and execution:
 
 ```ts
-const affected = await save(
+const affectedRows = await save(
   pool,
   {
     id: 10,
@@ -1809,20 +1799,20 @@ const affected = await save(
     active: true,
   },
   "users",
-  attrs,
+  attributes,
 )
 ```
 
 The same helper can also receive a custom execution function:
 
 ```ts
-const affected = await save(
+const affectedRows = await save(
   async (sql, args) => {
     return executor.execute(sql, args)
   },
   user,
   "users",
-  attrs,
+  attributes,
 )
 ```
 
@@ -1836,7 +1826,7 @@ Multiple objects can be converted into statements with:
 const statements = buildToSaveBatch(
   users,
   "users",
-  attrs,
+  attributes,
 )
 ```
 
@@ -1847,7 +1837,7 @@ const affected = await saveBatch(
   pool,
   users,
   "users",
-  attrs,
+  attributes,
 )
 ```
 
@@ -1915,7 +1905,7 @@ The batch execution APIs already provide this transaction handling automatically
 Boolean attributes can specify the values stored in MySQL:
 
 ```ts
-const attrs = {
+const attributes = {
   active: {
     type: "boolean",
     true: 1,
@@ -1934,7 +1924,7 @@ false -> 0
 Custom values are supported:
 
 ```ts
-const attrs = {
+const attributes = {
   active: {
     type: "boolean",
     true: "Y",
@@ -1986,7 +1976,7 @@ This allows application code to recognize duplicate persistence failures without
 const writer = new MySQLWriter(
   pool,
   "users",
-  attrs,
+  attributes,
 )
 
 await writer.write({
@@ -2002,7 +1992,7 @@ An optional mapper can transform the object before persistence:
 const writer = new MySQLWriter(
   pool,
   "users",
-  attrs,
+  attributes,
   false,
   user => ({
     ...user,
@@ -2017,7 +2007,7 @@ The `oneIfSuccess` option converts a positive affected-row count into `1`:
 const writer = new MySQLWriter(
   pool,
   "users",
-  attrs,
+  attributes,
   true,
 )
 ```
@@ -2030,7 +2020,7 @@ const writer = new MySQLWriter(
 const writer = new MySQLBatchWriter(
   pool,
   "users",
-  attrs,
+  attributes,
 )
 
 await writer.write(users)
@@ -2042,7 +2032,7 @@ A mapper can also be supplied:
 const writer = new MySQLBatchWriter(
   pool,
   "users",
-  attrs,
+  attributes,
   user => ({
     ...user,
     name: user.name.trim(),
@@ -2058,7 +2048,7 @@ const writer = new MySQLBatchWriter(
 const writer = new MySQLStreamWriter(
   pool,
   "users",
-  attrs,
+  attributes,
   1000,
 )
 
@@ -2270,17 +2260,11 @@ npm install mysql2-core
 import { MySQLDB } from "mysql2-core"
 
 const db = new MySQLDB({
-
-    host: "localhost",
-
-    port: 3306,
-
-    database: "demo",
-
-    user: "root",
-
-    password: "password"
-
+  host: "localhost",
+  port: 3306,
+  database: "demo",
+  user: "root",
+  password: "password"
 })
 ```
 
@@ -2290,8 +2274,8 @@ const db = new MySQLDB({
 
 ```ts
 const users = await db.query<User>(
-    `SELECT * FROM users WHERE age > ?`,
-    [18]
+  "SELECT * FROM users WHERE age > ?",
+  [18]
 )
 ```
 
@@ -2301,8 +2285,8 @@ const users = await db.query<User>(
 
 ```ts
 await db.execute(
-    `UPDATE users SET active = ? WHERE id = ?`
-    [true, 10]
+  "UPDATE users SET active = ? WHERE id = ?"
+  [true, 10]
 )
 ```
 
@@ -2312,16 +2296,15 @@ await db.execute(
 
 ```ts
 const tx = await db.beginTransaction()
-
 try {
-    await tx.execute(
-        `INSERT INTO users(name) VALUES(?)`,
-        ["John"]
-    )
-    await tx.commit()
+  await tx.execute(
+    "INSERT INTO users(name) VALUES(?)",
+    ["John"]
+  )
+  await tx.commit()
 }
 catch (err) {
-    await tx.rollback()
+  await tx.rollback()
 }
 ```
 
@@ -2331,14 +2314,14 @@ catch (err) {
 
 ```ts
 await db.executeBatch([
-    {
-        query: "INSERT INTO users(name) VALUES(?)",
-        params: ["John"]
-    },
-    {
-        query: "INSERT INTO users(name) VALUES(?)",
-        params: ["Jane"]
-    }
+  {
+    query: "INSERT INTO users(name) VALUES(?)",
+    params: ["John"]
+  },
+  {
+    query: "INSERT INTO users(name) VALUES(?)",
+    params: ["Jane"]
+  }
 ])
 ```
 
@@ -2350,7 +2333,7 @@ Stream large result sets without loading everything into memory.
 
 ```ts
 await db.stream(
-    "SELECT * FROM users",
+  "SELECT * FROM users",
     [],
     async user => {
         console.log(user)
@@ -2373,7 +2356,6 @@ Insert data efficiently.
 
 ```ts
 const writer = new MySQLWriter(db)
-
 await writer.write(users)
 ```
 
@@ -2383,7 +2365,6 @@ await writer.write(users)
 
 ```ts
 const writer = new MySQLBatchWriter(db)
-
 await writer.write(users)
 ```
 
@@ -2393,7 +2374,6 @@ await writer.write(users)
 
 ```ts
 const writer = new MySQLStreamWriter(db)
-
 await writer.write(stream)
 ```
 
@@ -2407,8 +2387,8 @@ Export query results without loading everything into memory.
 
 ```ts
 await exporter.export(
-    `SELECT * FROM users`,
-    "users.csv"
+  "SELECT * FROM users",
+  "users.csv"
 )
 ```
 
@@ -2420,19 +2400,15 @@ Rows are automatically mapped into TypeScript objects.
 
 ```ts
 interface User {
-
-    id: number
-
-    name: string
-
-    active: boolean
-
+  id: number
+  name: string
+  active: boolean
 }
 ```
 
 ```ts
 const users = await db.query<User>(
-    sql
+  sql
 )
 ```
 
@@ -2444,9 +2420,7 @@ Automatically converts database values.
 
 ```
 0  -> false
-
 1  -> true
-
 NULL -> null
 ```
 
@@ -2473,29 +2447,17 @@ Designed to work seamlessly with **SQL Repository**.
 
 ```
  Application
-
       │
-
       ▼
-
 SqlRepository
-
       │
-
       ▼
-
   Executor
-
       │
-
       ▼
-
 MySQL Adapter
-
       │
-
       ▼
-
    mysql2
 ```
 
@@ -2509,17 +2471,11 @@ Internally the adapter manages a connection pool.
 
 ```
  Application
-
       │
-
       ▼
-
 Pool Manager
-
       │
-
       ▼
-
  mysql2 Pool
 ```
 
@@ -2531,23 +2487,14 @@ Connection reuse improves performance.
 
 ```
  Application
-
       │
-
       ▼
-
  Transaction
-
       │
-
       ▼
-
 PoolConnection
-
       │
-
       ▼
-
    mysql2
 ```
 
@@ -2561,14 +2508,10 @@ Database errors are propagated as Promise rejections.
 
 ```ts
 try {
-
-    await db.execute(sql)
-
+  await db.execute(sql)
 }
 catch(err){
-
-    console.error(err)
-
+  console.error(err)
 }
 ```
 
@@ -2661,24 +2604,17 @@ This library is intended to be used together with the SQL Repository library.
 ```
                  SQL Repository
            (Metadata + SQL Builder)
-
                       │
-
                       ▼
-
                Executor Interface
-
                       │
-
         ┌─────────────┴─────────────┐
-
+        │                           │
         ▼                           ▼
-
    MySQL Adapter             PostgreSQL Adapter
-
+        │                           │
         ▼                           ▼
-
-      mysql2                         pg
+     mysql2                        pg
 ```
 
 The SQL Repository library generates SQL.
