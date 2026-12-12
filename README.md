@@ -1,5 +1,867 @@
 # mysql2-core
 
+MySQL database adapter and utility library for the `core-ts` ecosystem.
+
+`mysql2-core` wraps the callback-based [`mysql2`](https://www.npmjs.com/package/mysql2) driver and exposes Promise-based database operations through a small set of interfaces and manager classes. It also provides MySQL-oriented helpers for batch writes, metadata-driven persistence, result mapping, health checks, and streaming exports.
+
+The library is intended to keep MySQL driver details behind a reusable database interface while allowing applications and higher-level libraries to work with SQL statements and typed results.
+
+## Contents
+
+- [Design and responsibilities](#design-and-responsibilities)
+- [Installation](#installation)
+- [Quick start](#quick-start)
+- [Database interfaces](#database-interfaces)
+- [Pool and connection management](#pool-and-connection-management)
+- [Executing SQL](#executing-sql)
+- [Transactions](#transactions)
+- [Batch execution](#batch-execution)
+- [Metadata and SQL generation](#metadata-and-sql-generation)
+- [Writers](#writers)
+- [Result mapping and conversion](#result-mapping-and-conversion)
+- [Streaming export](#streaming-export)
+- [Health checks](#health-checks)
+- [Other utilities](#other-utilities)
+- [Configuration and behavior notes](#configuration-and-behavior-notes)
+- [Public API reference](#public-api-reference)
+
+## Design and responsibilities
+
+`mysql2-core` is the MySQL-specific integration layer. It uses `mysql2` for connections and SQL execution, then adapts the driver's callback APIs into Promise-returning functions.
+
+Its main responsibilities are:
+
+1. Create and manage a MySQL connection pool.
+2. Implement the `DB` and `Transaction` execution contracts exported by this package.
+3. Execute SQL statements and return affected-row counts or typed query results.
+4. Run batches of statements sequentially or as a transaction.
+5. Convert metadata-driven objects into MySQL `INSERT`, `UPDATE`, and upsert statements.
+6. Map result columns to application property names and convert configured boolean fields.
+7. Export query results row by row through a formatter and writer.
+8. Provide a MySQL health checker.
+
+A typical integration looks like this:
+
+```text
+Application / UseCase
+        |
+        v
+Database interface (DB)
+        |
+        v
+   PoolManager
+        |
+        v
+   mysql2 Pool
+        |
+        v
+      MySQL
+```
+
+Higher-level libraries such as `sql-core` can provide database-independent repositories and SQL-building functionality. `mysql2-core` supplies the concrete MySQL execution layer. This package does not declare a dependency on `sql-core`; it exports its own `DB`, `Transaction`, `Executor`, `Attribute`, `Attributes`, and `Statement` contracts from `src/metadata.ts`.
+
+## Installation
+
+Install `mysql2-core` and `mysql2` in the consuming application:
+
+```bash
+npm install mysql2-core mysql2
+```
+
+**Dependency note:** in the supplied package manifest, `mysql2` is listed under `devDependencies`, not `dependencies` or `peerDependencies`, even though the published source imports it at runtime. Applications should therefore declare `mysql2` as a direct dependency themselves.
+
+## Quick start
+
+Create a pool, wrap it in `PoolManager`, and use the manager's Promise-based methods:
+
+```typescript
+import { createPool, PoolManager } from "mysql2-core"
+
+const pool = createPool({
+  host: "localhost",
+  port: 3306,
+  database: "app",
+  user: "app_user",
+  password: "secret",
+  connectionLimit: 10,
+})
+
+const db = new PoolManager(pool)
+
+interface User {
+  id: string
+  username: string
+}
+
+async function findUser(id: string): Promise<User | null> {
+  return db.queryOne<User>(
+    "select id, username from users where id = ?",
+    [id],
+  )
+}
+
+async function createUser(id: string, username: string): Promise<number> {
+  return db.execute(
+    "insert into users(id, username) values(?, ?)",
+    [id, username],
+  )
+}
+```
+
+`createPool` configures the pool with `rowsAsArray: true`. The exported `query` helper converts the driver's row arrays into objects using the returned column metadata, so callers receive ordinary object-shaped query results.
+
+## Database interfaces
+
+The package exports its database contracts from `src/metadata.ts`.
+
+### `Executor`
+
+An `Executor` represents an object that can run SQL statements:
+
+```typescript
+export interface Executor {
+  driver: string
+  param(i: number): string
+  execute(sql: string, args?: any[]): Promise<number>
+  executeBatch(statements: Statement[], requireFirstAffected?: boolean): Promise<number>
+  query<T>(sql: string, args?: any[], map?: StringMap, bools?: Attribute[]): Promise<T[]>
+  queryOne<T>(sql: string, args?: any[], map?: StringMap, bools?: Attribute[]): Promise<T | null>
+  executeScalar<T>(sql: string, args?: any[]): Promise<T | null>
+  count(sql: string, args?: any[]): Promise<number>
+}
+```
+
+The `driver` value on the MySQL managers is `"mysql"`. `param(i)` returns `"?"`; the index is accepted to match the common contract, but MySQL uses the same placeholder for each parameter.
+
+### `DB` and `Transaction`
+
+`DB` extends `Executor` with `beginTransaction()`:
+
+```typescript
+export interface DB extends Executor {
+  beginTransaction(): Promise<Transaction>
+}
+```
+
+`Transaction` extends `Executor` with `commit()` and `rollback()`:
+
+```typescript
+export interface Transaction extends Executor {
+  commit(): Promise<void>
+  rollback(): Promise<void>
+}
+```
+
+`PoolManager` implements `DB`. `PoolConnectionManager` implements `Transaction` and delegates work to one checked-out `PoolConnection`.
+
+### `Statement`, `StringMap`, and metadata types
+
+```typescript
+export interface Statement {
+  query: string
+  params?: any[]
+}
+
+export interface StringMap {
+  [key: string]: string
+}
+```
+
+The `Attribute` and `Attributes` interfaces describe property-to-column metadata and are used by the SQL builders, writers, boolean conversion, and export mapping.
+
+## Pool and connection management
+
+### `Config`
+
+`createPool(conf)` accepts the package's `Config` interface, which includes:
+
+| Property | Purpose in the implementation |
+|---|---|
+| `host` | MySQL host; passed to `mysql2.createPool` |
+| `port` | MySQL port; passed through |
+| `database` | Database name; passed through |
+| `user` | Database user; passed through |
+| `password` | Database password; passed through |
+| `multipleStatements` | MySQL driver's multiple-statement connection option; passed through |
+| `connectionLimit` | Pool connection limit |
+| `max` | Copied to `connectionLimit` only when `max > 0` and `connectionLimit` is not set |
+| `server`, `min`, `idleTimeoutMillis` | Present in the package interface and spread into the driver options; this source does not implement separate handling for them |
+
+The pool factory always adds `rowsAsArray: true`:
+
+```typescript
+const pool = createPool({
+  host: "127.0.0.1",
+  port: 3306,
+  database: "app",
+  user: "app_user",
+  password: "secret",
+  connectionLimit: 10,
+})
+```
+
+### `PoolManager`
+
+`PoolManager` wraps a `mysql2` callback `Pool` and exposes the `DB` interface:
+
+- `execute(sql, args?)` runs a statement and returns `affectedRows`.
+- `executeBatch(statements, requireFirstAffected?)` executes a batch.
+- `query<T>(sql, args?, map?, bools?)` returns rows.
+- `queryOne<T>(...)` returns the first row or `null`.
+- `executeScalar<T>(sql, args?)` returns the first column of the first row or `null`.
+- `count(sql, args?)` returns a numeric scalar, or `0` when the scalar is `null`.
+- `beginTransaction()` checks out a connection, starts a transaction, and returns a `PoolConnectionManager`.
+
+### `PoolConnectionManager`
+
+`PoolConnectionManager` implements `Transaction`. Its SQL methods operate on the same checked-out connection. A successful `commit()` or a `rollback()` releases that connection. The class guards against releasing the same connection more than once.
+
+## Executing SQL
+
+The package exports standalone functions that accept either a `Pool` or a `PoolConnection` where applicable.
+
+### Execute a statement
+
+```typescript
+import { execute } from "mysql2-core"
+
+const affectedRows = await execute(
+  pool,
+  "update users set username = ? where id = ?",
+  ["Ada", "user-001"],
+)
+```
+
+`execute` uses `mysql2`'s `execute` method and resolves to `ResultSetHeader.affectedRows`.
+
+### Query rows
+
+```typescript
+import { query, queryOne, executeScalar, count } from "mysql2-core"
+
+const users = await query<User>(pool, "select id, username from users")
+const user = await queryOne<User>(pool, "select id, username from users where id = ?", [id])
+const total = await count(pool, "select count(*) as total from users")
+const firstValue = await executeScalar<string>(pool, "select username from users where id = ?", [id])
+```
+
+- `query` resolves to an array (including an empty array when there are no rows).
+- `queryOne` returns the first result or `null`.
+- `executeScalar` returns the first property value of the first row or `null`.
+- `count` converts a `null` scalar result to `0`.
+
+### Parameter normalization
+
+`toArray(args)` normalizes query parameters before passing them to `mysql2`:
+
+- Missing arguments become an empty array.
+- `undefined` and `null` values become `null`.
+- `Date` objects are kept as dates.
+- Other object values are kept as objects by default.
+- When `resource.string` is enabled, non-Date object values are converted with `JSON.stringify`.
+
+`resource` is a class with static flags:
+
+```typescript
+import { resource } from "mysql2-core"
+
+resource.string = true
+```
+
+This is a process-wide setting. Enable it only when the application expects object parameters to be stored as JSON strings.
+
+## Transactions
+
+Use `PoolManager.beginTransaction()` when several operations must share one transaction and connection:
+
+```typescript
+const tx = await db.beginTransaction()
+
+try {
+  await tx.execute(
+    "insert into users(id, username) values(?, ?)",
+    ["user-001", "Ada"],
+  )
+
+  await tx.execute(
+    "update account_summary set user_count = user_count + 1 where id = ?",
+    ["main"],
+  )
+
+  await tx.commit()
+} catch (err) {
+  try {
+    await tx.rollback()
+  } catch {
+    // Preserve the original operation error.
+  }
+  throw err
+}
+```
+
+`beginTransaction()` acquires a pool connection before starting the transaction. If starting the transaction fails, the implementation releases the connection and rejects.
+
+The package also exports lower-level helpers for callers that manage a `PoolConnection` directly:
+
+- `getConnection(pool)`
+- `beginTransaction(connection)`
+- `commit(connection)`
+- `rollback(connection)`
+
+The helper `commit(connection)` releases the connection after a successful commit. `rollback(connection)` releases it after the rollback callback, including when rollback reports an error.
+
+## Batch execution
+
+A batch is an array of `Statement` objects:
+
+```typescript
+const statements = [
+  { query: "update users set username = ? where id = ?", params: ["Ada", "user-001"] },
+  { query: "insert into audit_log(event) values(?)", params: ["user-updated"] },
+]
+
+const affectedRows = await db.executeBatch(statements)
+```
+
+### `executeBatch`
+
+`executeBatch(pool, statements, requireFirstAffected?)` behaves as follows:
+
+- An empty or missing statement array returns `0`.
+- A single statement is executed directly.
+- Multiple statements acquire a connection and are executed through `executeBatchConnectionTx`, which starts and commits a transaction.
+- When `requireFirstAffected` is `true`, the first statement runs first. If it affects zero rows, the remaining statements are skipped.
+
+### `executeBatchConnectionTx`
+
+This function is the transaction-oriented batch helper for an already acquired `PoolConnection`. For multiple statements it starts a transaction, executes the statements, commits on success, and attempts rollback on error. The original execution error is preserved if rollback also fails.
+
+### `executeBatchConnection`
+
+This function executes a batch on an existing connection without starting or committing a transaction. The caller controls the connection and transaction lifecycle.
+
+### Multiple-statement mode
+
+By default, batch statements are executed one by one. When `resource.multipleStatements` is `true`, the implementation joins the SQL text into a single multi-statement query and flattens the statement parameter arrays:
+
+```typescript
+import { createPool, PoolManager, resource } from "mysql2-core"
+
+const pool = createPool({
+  host: "localhost",
+  database: "app",
+  user: "app_user",
+  password: "secret",
+  multipleStatements: true,
+})
+
+resource.multipleStatements = true
+
+const db = new PoolManager(pool)
+```
+
+Both settings have a role: `Config.multipleStatements` enables multiple statements in the underlying MySQL connection, while `resource.multipleStatements` selects the combined-query execution path in this library. Setting only one does not enable the full behavior. Enable multi-statement execution only when required by the application.
+
+### Duplicate-key errors
+
+For errors returned by `execute` and the combined multi-statement execution path, MySQL duplicate-entry errors (`errno === 1062` and `code === "ER_DUP_ENTRY"`) are augmented with `error = "duplicate"`. The query helpers do not apply this transformation.
+
+## Metadata and SQL generation
+
+The package exports the metadata types and SQL builders from `src/metadata.ts` and `src/build.ts`.
+
+### `Attribute` and `Attributes`
+
+`Attributes` maps each application property to an `Attribute` description:
+
+```typescript
+import { Attributes } from "mysql2-core"
+
+const userModel: Attributes = {
+  id: {
+    type: "string",
+    column: "id",
+    key: true,
+  },
+  username: {
+    type: "string",
+    column: "username",
+  },
+  dateOfBirth: {
+    type: "datetime",
+    column: "date_of_birth",
+  },
+  active: {
+    type: "boolean",
+    column: "active",
+    true: 1,
+    false: 0,
+  },
+  version: {
+    type: "number",
+    column: "version",
+    version: true,
+  },
+}
+```
+
+Supported `DataType` values are:
+
+`ObjectId`, `date`, `datetime`, `time`, `boolean`, `number`, `integer`, `string`, `text`, `object`, `array`, `binary`, `primitives`, `booleans`, `numbers`, `integers`, `strings`, `dates`, `datetimes`, and `times`.
+
+The implementation uses these `Attribute` properties:
+
+| Property | Behavior in the source |
+|---|---|
+| `name` | Set to the application property name by metadata/build helpers |
+| `column` | Database column name; defaults to the property name |
+| `type` | Used to identify boolean attributes for result conversion |
+| `default` | Used by `buildToSave` when an object value is `null` or `undefined` |
+| `key` | Marks a primary-key attribute for save/update SQL generation |
+| `noinsert` | Excludes the attribute from insert columns |
+| `noupdate` | Excludes the attribute from update assignments |
+| `version` | Marks a version attribute used by the save builder |
+| `ignored` | Excludes the attribute from generated save columns and metadata field lists |
+| `true`, `false` | Values written for boolean attributes when building SQL |
+
+`metadata(attrs)` derives primary-key attributes, boolean attributes, non-ignored fields, a database-column-to-property map when needed, and the version property. It also sets each attribute's `name` property in place.
+
+### Build a save statement
+
+`buildToSave` generates a MySQL statement from an object, table name, and metadata:
+
+```typescript
+import { buildToSave } from "mysql2-core"
+
+const statement = buildToSave(
+  {
+    id: "user-001",
+    username: "Ada",
+    dateOfBirth: new Date("1990-01-01T00:00:00.000Z"),
+  },
+  "users",
+  userModel,
+)
+
+// statement.query contains the generated SQL.
+// statement.params contains the bound values.
+```
+
+The builder uses the following strategy:
+
+1. It detects the configured primary keys.
+2. If a primary-key value is missing (`null` or `undefined`), it treats the object as an insert candidate.
+3. For an insert candidate, it generates `INSERT`; when primary-key metadata exists, it uses `INSERT IGNORE`.
+4. When all configured primary-key values are present, it can generate `INSERT ... ON DUPLICATE KEY UPDATE` when there are insert columns and update assignments.
+5. If there are update assignments but no insert columns, it generates an `UPDATE ... WHERE` statement using the primary keys.
+6. A configured version attribute is initialized to `1` for inserts and incremented in the update assignment. On the builder's direct `UPDATE ... WHERE` path (when no insert columns are generated), a supplied numeric version is also included in the `WHERE` condition. The `INSERT ... ON DUPLICATE KEY UPDATE` path does not add a version predicate.
+
+Additional rules in the implementation:
+
+- `ignored` and `noinsert` attributes are omitted from insert columns.
+- `ignored`, `key`, and `noupdate` attributes are omitted from update assignments.
+- A configured default is substituted when the object value is nullish.
+- Empty strings and numeric values are written into the SQL text as literals; other non-boolean values use `?` parameters.
+- Boolean values use the attribute's configured `true`/`false` values, defaulting to `1`/`0`.
+- A version column is added to insert columns when it is configured but was not supplied as an ordinary insert value.
+
+`buildToSave` returns a `Statement` with an empty `query` when there is no operation to generate.
+
+### Build a batch of save statements
+
+```typescript
+import { buildToSaveBatch } from "mysql2-core"
+
+const statements = buildToSaveBatch(users, "users", userModel)
+```
+
+`buildToSaveBatch` applies `buildToSave` to each object and omits statements whose generated query is empty.
+
+### Placeholder helpers
+
+- `param(i)` returns `?`.
+- `params(length, from?)` returns an array of `?` placeholders.
+- `toString(number)` returns the finite number as a string, or `"null"` for `NaN` and infinite values.
+
+The builders accept a custom `buildParam` callback, although the default MySQL implementation uses `?` placeholders.
+
+## Writers
+
+The package provides three metadata-driven writer classes. They use `metadata`, `buildToSave`, and `buildToSaveBatch` internally.
+
+### `MySQLWriter<T>`
+
+Writes one object at a time:
+
+```typescript
+import { MySQLWriter } from "mysql2-core"
+
+const writer = new MySQLWriter<User>(pool, "users", userModel)
+const affectedRows = await writer.write(user)
+```
+
+Constructor arguments:
+
+1. `pool`: a `Pool` or `PoolConnection`.
+2. `table`: target table name.
+3. `attributes`: object-to-column metadata.
+4. `oneIfSuccess?`: when `true`, the result is normalized to `1` for any positive affected-row count, otherwise `0`.
+5. `map?`: optional object transformation before SQL generation.
+6. `buildParam?`: optional placeholder builder; defaults to `?`.
+
+A falsy object or an empty generated statement returns `0`.
+
+### `BufferedBatchWriter<T>`
+
+Buffers objects and flushes when the configured number of items is reached:
+
+```typescript
+import { BufferedBatchWriter } from "mysql2-core"
+
+const writer = new BufferedBatchWriter<User>(
+  pool,
+  "users",
+  userModel,
+  500, // buffer size; default is 1000
+)
+
+for (const user of users) {
+  await writer.write(user)
+}
+
+// Flush the remaining items after the loop.
+await writer.flush()
+```
+
+`write` returns `0` while the buffer is below its threshold. When the threshold is reached, it calls `flush()` and returns the batch's affected-row count. Call `flush()` at the end of the producer to persist any remaining items.
+
+An optional map function transforms each object before it is buffered. The buffer is cleared after a successful flush; when batch execution rejects, the current buffer is not cleared by the success handler.
+
+### `BatchWriter<T>`
+
+Writes an array of objects immediately as a batch:
+
+```typescript
+import { BatchWriter } from "mysql2-core"
+
+const writer = new BatchWriter<User>(pool, "users", userModel)
+const affectedRows = await writer.write(users)
+```
+
+An optional map function is applied to each object before statements are generated. An empty array returns `0`.
+
+## Result mapping and conversion
+
+### Column-to-property mapping
+
+The package supports `StringMap`, a mapping from source column/key names to destination property names:
+
+```typescript
+const columnMap = {
+  date_of_birth: "dateOfBirth",
+}
+
+const users = await db.query<User>(
+  "select id, username, date_of_birth from users",
+  [],
+  columnMap,
+)
+```
+
+The `map` argument is passed through `handleResults`, which applies `mapArray` to the query result. `map`, `mapArray`, and `mapOne` are also exported as standalone helpers.
+
+### Boolean conversion
+
+Pass boolean attribute metadata to `query` or `queryOne`:
+
+```typescript
+import { Attribute } from "mysql2-core"
+
+const bools: Attribute[] = [
+  { name: "active", type: "boolean", true: 1 },
+]
+
+const users = await db.query<User>(
+  "select id, active from users",
+  [],
+  undefined,
+  bools,
+)
+```
+
+For each configured field:
+
+- Existing boolean values and `null`/`undefined` are left unchanged.
+- Without a custom `true` value, `"1"`, `"T"`, `"Y"`, `"true"`, and `"on"` are converted to `true`; other non-null values become `false`.
+- With a custom `true` value, the implementation compares the field value to that value using loose equality.
+
+The `false` metadata value is used by SQL generation when writing booleans; `handleBool` does not consult it when reading results.
+
+### Selecting and filtering fields
+
+- `getFields(fields, all?)` returns the requested fields, optionally filtered against an allowed list. When the input is empty or no requested field is allowed, it returns `undefined`.
+- `buildFields(fields, all?)` converts that result to a comma-separated list, or `"*"` when no fields remain.
+- `getMapField(name, map?)` returns the mapped field name when a string mapping exists; otherwise it returns the original name.
+- `formatData(nameColumn, data, map?)` converts a positional row array into an object using the field metadata.
+
+### Other mapping helpers
+
+- `handleResults(rows, map?, bools?)`
+- `handleBool(objects, bools)`
+- `map(object, map?)`
+- `mapArray(results, map?)`
+- `mapOne(result, map?)`
+- `buildMap(attributes)`
+- `select(table, attributes)`
+
+`buildMap` derives a lowercase database-column-to-property map from the supplied `Attributes`. `select` builds a basic `SELECT column1,column2 FROM table` statement from all configured attributes; it does not filter out attributes marked `ignored`.
+
+## Streaming export
+
+The library provides two streaming export classes built on the event-based `mysql2` `Connection` API. They execute a query and process rows from the driver's result stream rather than first collecting all rows into an array.
+
+Both classes pause and resume the connection while each row is formatted and written. They can map database column names to application property names through optional `Attributes` and can report progress at a configurable interval (default `10000` rows).
+
+### `Exporter<T>`
+
+`Exporter` accepts callback functions directly:
+
+```typescript
+import { Exporter, Statement } from "mysql2-core"
+import { Connection } from "mysql2"
+
+const exporter = new Exporter<User>(
+  connection,
+  "users.csv",
+  async (): Promise<Statement> => ({
+    query: "select id, username from users",
+  }),
+  (user) => `${user.id},${user.username}\n`,
+  (chunk) => fileWriter.write(chunk),
+  (callback) => fileWriter.end(callback),
+  userModel,
+  (message) => logger.info(message),
+  10000,
+)
+
+const exportedRows = await exporter.export()
+```
+
+Constructor arguments are the MySQL `Connection`, output filename (used in progress messages), asynchronous query builder, row formatter, chunk writer, writer end callback, optional attributes, optional progress logger, and progress interval.
+
+### `ExportService<T>`
+
+`ExportService` uses small interfaces for its collaborators:
+
+```typescript
+export interface QueryBuilder {
+  build(ctx?: any): Promise<Statement>
+}
+
+export interface Formatter<T> {
+  format(row: T): string
+}
+
+export interface FileWriter {
+  write(chunk: string): boolean
+  flush?(cb?: () => void): void
+  end?(cb?: () => void): void
+}
+```
+
+Example:
+
+```typescript
+import { ExportService } from "mysql2-core"
+
+const service = new ExportService<User>(
+  connection,
+  "users.csv",
+  queryBuilder,
+  formatter,
+  fileWriter,
+  userModel,
+  (message) => logger.info(message),
+)
+
+const exportedRows = await service.export({ active: true })
+```
+
+When export finishes, `ExportService` calls `writer.end()` when available; otherwise it calls `writer.flush()` when available.
+
+**Connection ownership:** both exporters call `connection.end()` after a successful stream completion. Pass a connection dedicated to the export operation; do not expect to reuse that connection afterwards.
+
+**Backpressure and error behavior:** the implementation pauses/resumes the MySQL connection while handling each row, but it does not use the boolean return from `FileWriter.write` or the injected writer callback to wait for downstream drain events. It records stream errors and rejects the export Promise when the stream ends with an error. Applications with writers that require explicit backpressure handling should account for that outside these classes.
+
+## Health checks
+
+`MySQLChecker` implements the exported `HealthChecker` interface and uses a `mysql2/promise` `Pool`:
+
+```typescript
+import { MySQLChecker } from "mysql2-core"
+import { createPool } from "mysql2/promise"
+
+const promisePool = createPool({
+  host: "localhost",
+  database: "app",
+  user: "app_user",
+  password: "secret",
+})
+
+const checker = new MySQLChecker(promisePool, "mysql", 4500)
+const health = await checker.check()
+```
+
+`check()` runs `SELECT 1` and returns an object containing:
+
+- `name`: configured service name, defaulting to `"mysql"`.
+- `healthy`: `true` when the query succeeds, otherwise `false`.
+- `timestamp`: current ISO timestamp.
+- `latency`: elapsed milliseconds.
+- `error`: on failure, an object containing the error `message` and `code`.
+
+The timeout defaults to `4500` milliseconds. The checker races the query against a timeout Promise; it does not cancel the underlying query when the timeout wins.
+
+## Other utilities
+
+### `StringAdapter`
+
+`StringAdapter` provides a simple prefix-search and insert-ignore adapter for a configured table and column:
+
+```typescript
+import { StringAdapter } from "mysql2-core"
+
+const adapter = new StringAdapter(pool, "tags", "name")
+const suggestions = await adapter.load("ty", 20)
+const inserted = await adapter.save(["typescript", "mysql"])
+```
+
+- `load(key, max)` selects values with `LIKE key%`, orders by the configured column, and applies the supplied limit.
+- `save(values)` inserts values using `INSERT IGNORE`; an empty list returns `0`.
+
+`StringRepository` and `StringService` are exported aliases of `StringAdapter`.
+
+### `select`
+
+`select(table, attrs)` creates a simple SELECT statement using each attribute's configured `column`, or its property name when `column` is absent.
+
+## Configuration and behavior notes
+
+1. **Use trusted SQL identifiers.** Table names and column names are interpolated into generated SQL. Metadata, table names, column names, and the `StringAdapter` table/column/limit inputs should be controlled by application code, not untrusted request values. Parameterize data values.
+2. **Understand the two multi-statement flags.** `Config.multipleStatements` configures the MySQL driver; `resource.multipleStatements` selects the library's combined-batch path. They are separate settings.
+3. **Know which API uses which driver style.** Pool execution and transaction management use callback-based `mysql2` pools/connections wrapped in Promises. `MySQLChecker` uses a `mysql2/promise` pool. Exporters use a callback-based `mysql2` `Connection`.
+4. **Use a dedicated export connection.** Both exporters close their connection after successful completion.
+5. **Flush buffered writes.** `BufferedBatchWriter` does not automatically flush a partial buffer at the end of input; call `flush()` explicitly.
+6. **Treat resource flags as global settings.** `resource.string` and `resource.multipleStatements` are static properties that affect the process, not an individual pool or manager.
+7. **Be aware of the package manifest.** The supplied `package.json` lists `mysql2` as a development dependency although the runtime source imports it. Declare `mysql2` directly in applications using this package.
+8. **The source package is TypeScript-first.** `package.json` points `main` to `./lib/index.js` and `types` to `./src/index.ts`; `build:lib` runs `tsc`, and `clean:lib` removes the generated `lib` directory.
+
+## Public API reference
+
+The package's `src/index.ts` re-exports everything from `src/build.ts` and `src/metadata.ts`, and exports the following MySQL-specific API.
+
+### Pool and transaction management
+
+- `Config`
+- `createPool`
+- `getConnection`
+- `beginTransaction`
+- `commit`
+- `rollback`
+- `PoolManager`
+- `PoolConnectionManager`
+- `resource`
+
+### SQL execution and batching
+
+- `execute`
+- `query`
+- `queryOne`
+- `executeScalar`
+- `count`
+- `executeBatch`
+- `executeBatchConnectionTx`
+- `executeBatchConnection`
+- `toArray`
+
+### Result mapping and field helpers
+
+- `handleResults`
+- `handleBool`
+- `formatData`
+- `map`
+- `mapArray`
+- `mapOne`
+- `buildMap`
+- `getFields`
+- `buildFields`
+- `getMapField`
+- `isEmpty`
+- `select`
+
+### Writers and adapters
+
+- `StringAdapter`
+- `StringRepository` (alias)
+- `StringService` (alias)
+- `MySQLWriter<T>`
+- `BufferedBatchWriter<T>`
+- `BatchWriter<T>`
+
+### Export and health check
+
+- `AnyMap`
+- `HealthChecker`
+- `MySQLChecker`
+- `SimpleMap`
+- `Formatter<T>`
+- `FileWriter`
+- `QueryBuilder`
+- `Exporter<T>`
+- `ExportService<T>`
+
+### SQL builders and metadata re-exports
+
+From `src/build.ts`:
+
+- `param`
+- `params`
+- `Metadata`
+- `metadata`
+- `buildToSave`
+- `buildToSaveBatch`
+- `toString`
+
+From `src/metadata.ts`:
+
+- `StringMap`
+- `Statement`
+- `Executor`
+- `Transaction`
+- `DB`
+- `DataType`
+- `Attribute`
+- `Attributes`
+
+---
+
+## Scope of this README
+
+This README is based on the supplied `mysql2-core` source archive (`src/index.ts`, `src/build.ts`, `src/metadata.ts`) and its `package.json`. It describes behavior present in those files; it does not assume additional functionality from other `core-ts` packages or from generated files that were not included in the archive.
+
+### Examples
+- [sql-modular-sample](https://github.com/source-code-template/sql-modular-sample): RESI API with express and MySQL
+- [mysql-export-csv-sample](https://github.com/typescript-sample/mysql-export-csv-sample): A batch job to export data from MySQL to a CSV file
+- [mysql-export-sample](https://github.com/typescript-sample/mysql-export-sample): A batch job to export data from MySQL to a fixed-length file
+- [import-csv-sample](https://github.com/typescript-sample/import-csv-sample): A batch job to import data into MySQL from a CSV file
+- [import-sample](https://github.com/typescript-sample/import-sample): A batch job to import data into MySQL from a fixed-length file
+
+## License
+
+MIT License
+
+# mysql2-core
+
 A lightweight TypeScript database abstraction for [mysql2](https://www.npmjs.com/package/mysql2), which has 4 main parts:
 - A unified API for connection pools, transactions, SQL execution, queries, result mapping, batch execution, and common database utilities.
 - Utilities for building and executing MySQL statements with [`mysql2`](https://www.npmjs.com/package/mysql2).
