@@ -68,22 +68,19 @@ Install `mysql2-core` and `mysql2` in the consuming application:
 npm install mysql2-core mysql2
 ```
 
-**Dependency note:** in the supplied package manifest, `mysql2` is listed under `devDependencies`, not `dependencies` or `peerDependencies`, even though the published source imports it at runtime. Applications should therefore declare `mysql2` as a direct dependency themselves.
-
 ## Quick start
 
 Create a pool, wrap it in `PoolManager`, and use the manager's Promise-based methods:
 
 ```typescript
-import { createPool, PoolManager } from "mysql2-core"
+import { createPool } from "mysql2"
+import { PoolManager } from "mysql2-core"
 
 const pool = createPool({
   host: "localhost",
-  port: 3306,
   database: "app",
-  user: "app_user",
-  password: "secret",
-  connectionLimit: 10,
+  user: "root",
+  password: "password"
 })
 
 const db = new PoolManager(pool)
@@ -107,8 +104,6 @@ async function createUser(id: string, username: string): Promise<number> {
   )
 }
 ```
-
-`createPool` configures the pool with `rowsAsArray: true`. The exported `query` helper converts the driver's row arrays into objects using the returned column metadata, so callers receive ordinary object-shaped query results.
 
 ## Database interfaces
 
@@ -170,35 +165,6 @@ export interface StringMap {
 The `Attribute` and `Attributes` interfaces describe property-to-column metadata and are used by the SQL builders, writers, boolean conversion, and export mapping.
 
 ## Pool and connection management
-
-### `Config`
-
-`createPool(conf)` accepts the package's `Config` interface, which includes:
-
-| Property | Purpose in the implementation |
-|---|---|
-| `host` | MySQL host; passed to `mysql2.createPool` |
-| `port` | MySQL port; passed through |
-| `database` | Database name; passed through |
-| `user` | Database user; passed through |
-| `password` | Database password; passed through |
-| `multipleStatements` | MySQL driver's multiple-statement connection option; passed through |
-| `connectionLimit` | Pool connection limit |
-| `max` | Copied to `connectionLimit` only when `max > 0` and `connectionLimit` is not set |
-| `server`, `min`, `idleTimeoutMillis` | Present in the package interface and spread into the driver options; this source does not implement separate handling for them |
-
-The pool factory always adds `rowsAsArray: true`:
-
-```typescript
-const pool = createPool({
-  host: "127.0.0.1",
-  port: 3306,
-  database: "app",
-  user: "app_user",
-  password: "secret",
-  connectionLimit: 10,
-})
-```
 
 ### `PoolManager`
 
@@ -279,13 +245,13 @@ const tx = await db.beginTransaction()
 
 try {
   await tx.execute(
-    "insert into users(id, username) values(?, ?)",
-    ["user-001", "Ada"],
+    "update users set name = ? where id = ?",
+    ["John", 100]
   )
 
   await tx.execute(
-    "update account_summary set user_count = user_count + 1 where id = ?",
-    ["main"],
+    "update user_audit set updated_at = ? where id = ?",
+    [new Date(), 100]
   )
 
   await tx.commit()
@@ -315,9 +281,15 @@ The helper `commit(connection)` releases the connection after a successful commi
 A batch is an array of `Statement` objects:
 
 ```typescript
-const statements = [
-  { query: "update users set username = ? where id = ?", params: ["Ada", "user-001"] },
-  { query: "insert into audit_log(event) values(?)", params: ["user-updated"] },
+const statements: Statement[] = [
+  {
+    query: "insert into users(id, name) values (:1, :2)",
+    params: [1, "Alice"]
+  },
+  {
+    query: "insert into users(id, name) values (:1, :2)",
+    params: [2, "Bob"]
+  }
 ]
 
 const affectedRows = await db.executeBatch(statements)
@@ -345,7 +317,8 @@ This function executes a batch on an existing connection without starting or com
 By default, batch statements are executed one by one. When `resource.multipleStatements` is `true`, the implementation joins the SQL text into a single multi-statement query and flattens the statement parameter arrays:
 
 ```typescript
-import { createPool, PoolManager, resource } from "mysql2-core"
+import { createPool } from "mysql2"
+import { PoolManager, resource } from "mysql2-core"
 
 const pool = createPool({
   host: "localhost",
@@ -497,7 +470,7 @@ Writes one object at a time:
 import { MySQLWriter } from "mysql2-core"
 
 const writer = new MySQLWriter<User>(pool, "users", userModel)
-const affectedRows = await writer.write(user)
+const affectedRows = await writer.write({ id: "user-001", username: "alice" })
 ```
 
 Constructor arguments:
@@ -517,6 +490,11 @@ Buffers objects and flushes when the configured number of items is reached:
 
 ```typescript
 import { BufferedBatchWriter } from "mysql2-core"
+
+const users = [
+  { id: "user-001", username: "alice" },
+  { id: "user-002", username: "bob" },
+]
 
 const writer = new BufferedBatchWriter<User>(
   pool,
@@ -543,6 +521,11 @@ Writes an array of objects immediately as a batch:
 
 ```typescript
 import { BatchWriter } from "mysql2-core"
+
+const users = [
+  { id: "user-001", username: "alice" },
+  { id: "user-002", username: "bob" },
+]
 
 const writer = new BatchWriter<User>(pool, "users", userModel)
 const affectedRows = await writer.write(users)
