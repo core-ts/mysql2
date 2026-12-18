@@ -12,13 +12,14 @@ The library is intended to keep MySQL driver details behind a reusable database 
 - [Installation](#installation)
 - [Quick start](#quick-start)
 - [Database interfaces](#database-interfaces)
-- [Pool and connection management](#pool-and-connection-management)
 - [Executing SQL](#executing-sql)
+- [Pool and connection management](#pool-and-connection-management)
+- [PoolManager](#poolmanager)
 - [Transactions](#transactions)
 - [Batch execution](#batch-execution)
 - [Metadata and SQL generation](#metadata-and-sql-generation)
-- [Writers](#writers)
 - [Result mapping and conversion](#result-mapping-and-conversion)
+- [Writers](#writers)
 - [Streaming export](#streaming-export)
 - [Health checks](#health-checks)
 - [Other utilities](#other-utilities)
@@ -49,7 +50,7 @@ Application / UseCase
 Database interface (DB)
         |
         v
-   PoolManager
+   PoolManager (class)
         |
         v
    mysql2 Pool
@@ -90,14 +91,14 @@ interface User {
   username: string
 }
 
-async function findUser(id: string): Promise<User | null> {
+function findUser(id: string): Promise<User | null> {
   return db.queryOne<User>(
     "select id, username from users where id = ?",
     [id],
   )
 }
 
-async function createUser(id: string, username: string): Promise<number> {
+function createUser(id: string, username: string): Promise<number> {
   return db.execute(
     "insert into users(id, username) values(?, ?)",
     [id, username],
@@ -129,6 +130,14 @@ export interface Executor {
 The `driver` value on the MySQL managers is `"mysql"`. `param(i)` returns `"?"`; the index is accepted to match the common contract, but MySQL uses the same placeholder for each parameter.
 
 ### `DB` and `Transaction`
+
+```text
+        Executor
+           │
+ ┌─────────┴─────────┐
+ │                   │
+DB              Transaction
+```
 
 `DB` extends `Executor` with `beginTransaction()`:
 
@@ -164,24 +173,6 @@ export interface StringMap {
 
 The `Attribute` and `Attributes` interfaces describe property-to-column metadata and are used by the SQL builders, writers, boolean conversion, and export mapping.
 
-## Pool and connection management
-
-### `PoolManager`
-
-`PoolManager` wraps a `mysql2` callback `Pool` and exposes the `DB` interface:
-
-- `execute(sql, args?)` runs a statement and returns `affectedRows`.
-- `executeBatch(statements, requireFirstAffected?)` executes a batch.
-- `query<T>(sql, args?, map?, bools?)` returns rows.
-- `queryOne<T>(...)` returns the first row or `null`.
-- `executeScalar<T>(sql, args?)` returns the first column of the first row or `null`.
-- `count(sql, args?)` returns a numeric scalar, or `0` when the scalar is `null`.
-- `beginTransaction()` checks out a connection, starts a transaction, and returns a `PoolConnectionManager`.
-
-### `PoolConnectionManager`
-
-`PoolConnectionManager` implements `Transaction`. Its SQL methods operate on the same checked-out connection. A successful `commit()` or a `rollback()` releases that connection. The class guards against releasing the same connection more than once.
-
 ## Executing SQL
 
 The package exports standalone functions that accept either a `Pool` or a `PoolConnection` where applicable.
@@ -194,7 +185,7 @@ import { execute } from "mysql2-core"
 const affectedRows = await execute(
   pool,
   "update users set username = ? where id = ?",
-  ["Ada", "user-001"],
+  ["Alice", "user-001"],
 )
 ```
 
@@ -216,6 +207,35 @@ const firstValue = await executeScalar<string>(pool, "select username from users
 - `executeScalar` returns the first property value of the first row or `null`.
 - `count` converts a `null` scalar result to `0`.
 
+### Connection and Transaction helpers
+
+The library exposes transaction helpers:
+
+```ts
+import { beginTransaction, commit, rollback } from "mysql2-core"
+```
+
+Example:
+
+```ts
+const connection = await getConnection(pool)
+
+try {
+  await beginTransaction(connection)
+
+  await execute(
+    connection,
+    "insert into users(name) values(?)",
+    ["John"]
+  )
+
+  await commit(connection) // release connection inside commit
+} catch (err) {
+  await rollback(connection) // release connection inside rollback
+  throw err
+}
+```
+
 ### Parameter normalization
 
 `toArray(args)` normalizes query parameters before passing them to `mysql2`:
@@ -234,7 +254,201 @@ import { resource } from "mysql2-core"
 resource.string = true
 ```
 
+For example:
+
+```ts
+await db.execute(
+  "INSERT INTO documents(data) VALUES (?)",
+  [{ name: "John", age: 30 }]
+)
+```
+
+With `resource.string = true`, the object is serialized using `JSON.stringify()`.
+
 This is a process-wide setting. Enable it only when the application expects object parameters to be stored as JSON strings.
+
+## Pool and connection management
+
+```text
+                    Executor
+                       │
+             ┌─────────┴─────────┐
+             │                   │
+            DB              Transaction         (interfaces of mysql2-core)
+             │                   │
+        PoolManager     PoolConnectionManager   (classes of mysql2-core)
+             │                   │
+           Pool            PoolConnection       (mysql2 library)
+```
+
+### `PoolManager`
+
+`PoolManager` wraps a `mysql2` callback `Pool` and exposes the `DB` interface:
+
+- `execute(sql, args?)` runs a statement and returns `affectedRows`.
+- `executeBatch(statements, requireFirstAffected?)` executes a batch.
+- `query<T>(sql, args?, map?, bools?)` returns rows.
+- `queryOne<T>(...)` returns the first row or `null`.
+- `executeScalar<T>(sql, args?)` returns the first column of the first row or `null`.
+- `count(sql, args?)` returns a numeric scalar, or `0` when the scalar is `null`.
+- `beginTransaction()` checks out a connection, starts a transaction, and returns a `PoolConnectionManager`.
+
+### `PoolConnectionManager`
+
+`PoolConnectionManager` implements `Transaction`. Its SQL methods operate on the same checked-out connection. A successful `commit()` or a `rollback()` releases that connection. The class guards against releasing the same connection more than once.
+
+## PoolManager
+
+`PoolManager` provides the `DB` implementation for a MySQL connection pool.
+
+```ts
+import { createPool } from "mysql2"
+import { PoolManager} from "mysql2-core"
+
+const pool = createPool({
+  host: "localhost",
+  database: "app",
+  user: "root",
+  password: "password"
+})
+
+const db = new PoolManager(pool)
+
+interface User {
+  id: number
+  name: string
+  status: string
+}
+
+const users = await db.query<User>(
+  "select id, name from users where status = ?",
+  ["ACTIVE"]
+)
+
+const affectedRows = await db.execute(
+  {
+    query: "update users set status = ? where id = ?",
+    params: ["ACTIVE", 100]
+  }
+)
+```
+
+The MySQL driver identifier is:
+
+```ts
+db.driver
+// "mysql"
+```
+
+Parameter placeholders are represented by:
+
+```ts
+db.param(0)
+// "?"
+```
+
+
+### Execute SQL
+
+`execute()` executes a parameterized statement and returns the affected-row count.
+
+```ts
+const affectedRows = await db.execute(
+  "UPDATE users SET name = ? WHERE id = ?",
+  ["Alice", 10]
+)
+```
+
+### Query Rows
+
+Use `query()` when multiple rows are expected.
+
+```ts
+const users = await db.query<User>(
+  "SELECT id, name FROM users WHERE active = ?",
+  [1]
+)
+```
+
+The result is converted from MySQL's array-row representation into objects using the returned field metadata.
+
+For example:
+
+```sql
+SELECT id, name FROM users
+```
+
+is represented as:
+
+```ts
+[
+  { id: 1, name: "Alice" },
+  { id: 2, name: "Bob" }
+]
+```
+
+### Query One Row
+
+`queryOne()` returns the first row or `null` when no row exists.
+
+```ts
+const user = await db.queryOne<User>(
+  "SELECT id, name FROM users WHERE id = ?",
+  [10]
+)
+
+if (!user) {
+  // user does not exist
+}
+```
+
+### Execute Scalar
+
+`executeScalar()` is intended for queries that return a single scalar value.
+
+It is particularly useful for queries such as:
+
+```sql
+SELECT COUNT(*)
+SELECT MAX(id)
+SELECT MIN(id)
+```
+
+Example:
+
+```ts
+const maxId = await db.executeScalar<number>(
+  "SELECT MAX(id) FROM users"
+)
+```
+
+Another example:
+
+```ts
+const username = await db.executeScalar<string>(
+  "SELECT name FROM users WHERE id = ?",
+  [10]
+)
+```
+
+`executeScalar()` returns the first column of the first row.
+
+If there is no row, it returns `null`.
+
+### Count
+
+`count()` is a convenience method for scalar count queries.
+
+```ts
+const total = await db.count(
+  "SELECT COUNT(*) FROM users WHERE active = ?",
+  [1]
+)
+```
+
+The result is always a `number`.
+
+If the scalar result is `null`, `count()` returns `0`.
 
 ## Transactions
 
@@ -246,7 +460,7 @@ const tx = await db.beginTransaction()
 try {
   await tx.execute(
     "update users set name = ? where id = ?",
-    ["John", 100]
+    ["Alice", 100]
   )
 
   await tx.execute(
@@ -254,13 +468,9 @@ try {
     [new Date(), 100]
   )
 
-  await tx.commit()
+  await tx.commit() // release connection inside commit
 } catch (err) {
-  try {
-    await tx.rollback()
-  } catch {
-    // Preserve the original operation error.
-  }
+  await tx.rollback() // release connection inside rollback
   throw err
 }
 ```
@@ -283,17 +493,73 @@ A batch is an array of `Statement` objects:
 ```typescript
 const statements: Statement[] = [
   {
-    query: "insert into users(id, name) values (:1, :2)",
+    query: "insert into users(id, name) values (?, ?)",
     params: [1, "Alice"]
   },
   {
-    query: "insert into users(id, name) values (:1, :2)",
+    query: "insert into users(id, name) values (?, ?)",
     params: [2, "Bob"]
   }
 ]
 
 const affectedRows = await db.executeBatch(statements)
 ```
+
+### `requireFirstAffected`
+
+`executeBatch()` supports an optional `requireFirstAffected` flag:
+
+```ts
+await db.executeBatch(statements, true)
+```
+
+When `requireFirstAffected` is `true`, the first statement determines whether the remaining statements are executed.
+
+If the first statement affects at least one row:
+
+```text
+statement 1
+    │
+    ├── rowCount > 0
+    │
+    ▼
+statement 2
+    ↓
+statement 3
+    ↓
+...
+```
+
+If the first statement affects zero rows:
+
+```text
+statement 1
+    │
+    └── rowCount = 0
+            ↓
+       stop remaining statements
+```
+
+The batch still completes its transaction lifecycle.
+
+For example:
+
+```ts
+const statements = [
+  {
+    query: "UPDATE users SET active = ? WHERE id = ?",
+    params: [1, 10]
+  },
+  {
+    query: "INSERT INTO audit_logs(user_id, action) VALUES (?, ?)",
+    params: [10, "activate"]
+  }
+]
+
+await db.executeBatch(statements, true)
+```
+
+This allows subsequent operations to depend on the first statement modifying at least one row.
 
 ### `executeBatch`
 
@@ -311,6 +577,64 @@ This function is the transaction-oriented batch helper for an already acquired `
 ### `executeBatchConnection`
 
 This function executes a batch on an existing connection without starting or committing a transaction. The caller controls the connection and transaction lifecycle.
+
+### Multiple Statements
+enables batch optimization by combining multiple SQL statements into a single MySQL request. This reduces the number of application-to-database round trips for batch operations. When disabled, statements are executed individually within the same transaction.
+
+`multipleStatements` is specifically a round-trip optimization.
+
+It enables batch optimization by combining multiple SQL statements into a single MySQL request. This reduces the number of application-to-database round trips for batch operations. When disabled, statements are executed individually within the same transaction.
+```text
+multipleStatements = false
+
+Application
+   │
+   ├── SQL 1 ──► MySQL
+   ├── SQL 2 ──► MySQL
+   ├── SQL 3 ──► MySQL
+   │
+   └── SQL 100 ─► MySQL
+
+≈ 100 database round trips
+```
+
+versus:
+
+```text
+multipleStatements = true
+
+Application
+   │
+   └── SQL 1; SQL 2; ...; SQL 100 ──► MySQL
+
+≈ 1 database round trip
+```
+
+For a batch containing many relatively small statements, that can be a meaningful performance improvement.
+
+
+Anyway, `multipleStatements` depends on the configuration in ConnectionString. So, I use `multipleStatements` as a global configuration.
+
+Enable:
+
+```ts
+import { resource } from "mysql2-core"
+
+resource.multipleStatements = true
+```
+
+It gives you a simple deployment-level decision:
+
+```text
+Connection configuration
+        │
+        ▼
+resource.multipleStatements
+        │
+        ├── false → individual execution
+        │
+        └── true  → combined batch execution
+```
 
 ### Multiple-statement mode
 
@@ -335,9 +659,28 @@ const db = new PoolManager(pool)
 
 Both settings have a role: `Config.multipleStatements` enables multiple statements in the underlying MySQL connection, while `resource.multipleStatements` selects the combined-query execution path in this library. Setting only one does not enable the full behavior. Enable multi-statement execution only when required by the application.
 
+### Multiple Statements
+
+When:
+
+```ts
+resource.multipleStatements = true
+```
+
+the batch implementation can combine multiple SQL statements into a single MySQL query.
+
+```ts
+import { resource } from "mysql2-core"
+
+resource.multipleStatements = true
+```
+
+Each statement is terminated with a semicolon when necessary, and parameters are flattened into a single parameter array.
+
 ### Duplicate-key errors
 
 For errors returned by `execute` and the combined multi-statement execution path, MySQL duplicate-entry errors (`errno === 1062` and `code === "ER_DUP_ENTRY"`) are augmented with `error = "duplicate"`. The query helpers do not apply this transformation.
+
 
 ## Metadata and SQL generation
 
@@ -416,6 +759,7 @@ const statement = buildToSave(
   userModel,
 )
 
+const affectedRows = await db.execute(statement.query, statement.params)
 // statement.query contains the generated SQL.
 // statement.params contains the bound values.
 ```
@@ -446,6 +790,7 @@ Additional rules in the implementation:
 import { buildToSaveBatch } from "mysql2-core"
 
 const statements = buildToSaveBatch(users, "users", userModel)
+const affectedRows = await db.executeBatch(statements)
 ```
 
 `buildToSaveBatch` applies `buildToSave` to each object and omits statements whose generated query is empty.
@@ -458,80 +803,6 @@ const statements = buildToSaveBatch(users, "users", userModel)
 
 The builders accept a custom `buildParam` callback, although the default MySQL implementation uses `?` placeholders.
 
-## Writers
-
-The package provides three metadata-driven writer classes. They use `metadata`, `buildToSave`, and `buildToSaveBatch` internally.
-
-### `MySQLWriter<T>`
-
-Writes one object at a time:
-
-```typescript
-import { MySQLWriter } from "mysql2-core"
-
-const writer = new MySQLWriter<User>(pool, "users", userModel)
-const affectedRows = await writer.write({ id: "user-001", username: "alice" })
-```
-
-Constructor arguments:
-
-1. `pool`: a `Pool` or `PoolConnection`.
-2. `table`: target table name.
-3. `attributes`: object-to-column metadata.
-4. `oneIfSuccess?`: when `true`, the result is normalized to `1` for any positive affected-row count, otherwise `0`.
-5. `map?`: optional object transformation before SQL generation.
-6. `buildParam?`: optional placeholder builder; defaults to `?`.
-
-A falsy object or an empty generated statement returns `0`.
-
-### `BufferedBatchWriter<T>`
-
-Buffers objects and flushes when the configured number of items is reached:
-
-```typescript
-import { BufferedBatchWriter } from "mysql2-core"
-
-const users = [
-  { id: "user-001", username: "alice" },
-  { id: "user-002", username: "bob" },
-]
-
-const writer = new BufferedBatchWriter<User>(
-  pool,
-  "users",
-  userModel,
-  500, // buffer size; default is 1000
-)
-
-for (const user of users) {
-  await writer.write(user)
-}
-
-// Flush the remaining items after the loop.
-await writer.flush()
-```
-
-`write` returns `0` while the buffer is below its threshold. When the threshold is reached, it calls `flush()` and returns the batch's affected-row count. Call `flush()` at the end of the producer to persist any remaining items.
-
-An optional map function transforms each object before it is buffered. The buffer is cleared after a successful flush; when batch execution rejects, the current buffer is not cleared by the success handler.
-
-### `BatchWriter<T>`
-
-Writes an array of objects immediately as a batch:
-
-```typescript
-import { BatchWriter } from "mysql2-core"
-
-const users = [
-  { id: "user-001", username: "alice" },
-  { id: "user-002", username: "bob" },
-]
-
-const writer = new BatchWriter<User>(pool, "users", userModel)
-const affectedRows = await writer.write(users)
-```
-
-An optional map function is applied to each object before statements are generated. An empty array returns `0`.
 
 ## Result mapping and conversion
 
@@ -598,6 +869,170 @@ The `false` metadata value is used by SQL generation when writing booleans; `han
 - `select(table, attributes)`
 
 `buildMap` derives a lowercase database-column-to-property map from the supplied `Attributes`. `select` builds a basic `SELECT column1,column2 FROM table` statement from all configured attributes; it does not filter out attributes marked `ignored`.
+
+## Writers
+
+The package provides three metadata-driven writer classes. They use `metadata`, `buildToSave`, and `buildToSaveBatch` internally.
+
+### `MySQLWriter<T>`
+
+Writes one object at a time:
+
+```typescript
+import { MySQLWriter } from "mysql2-core"
+
+const writer = new MySQLWriter<User>(pool, "users", userModel)
+
+const affectedRows = await await writer.write({
+  id: 1,
+  name: "John",
+  active: true
+})
+```
+
+Constructor arguments:
+
+1. `pool`: a `Pool` or `PoolConnection`.
+2. `table`: target table name.
+3. `userModel`: object-to-column metadata.
+4. `oneIfSuccess?`: when `true`, the result is normalized to `1` for any positive affected-row count, otherwise `0`.
+5. `map?`: optional object transformation before SQL generation.
+6. `buildParam?`: optional placeholder builder; defaults to `?`.
+
+A falsy object or an empty generated statement returns `0`.
+
+The operation is:
+
+```text
+write()
+  │
+  ├── map()
+  │
+  ▼
+buildToSave()
+  │
+  ▼
+execute()
+```
+
+#### Mapping
+
+A mapping function can transform the object before the SQL statement is created:
+
+```ts
+const writer = new MySQLWriter(
+  pool,
+  "users",
+  userModel,
+  false,
+  (user) => ({
+    ...user,
+    name: user.name.trim()
+  })
+)
+```
+
+#### `oneIfSuccess`
+
+When `oneIfSuccess` is enabled, the result is normalized to `0` or `1`:
+
+```ts
+const writer = new MySQLWriter(
+  pool,
+  "users",
+  userModel,
+  true
+)
+```
+
+The result becomes:
+
+```text
+0 → zero affected rows
+1 → one or more affected rows
+```
+
+### `BufferedBatchWriter<T>`
+
+Buffers objects and flushes when the configured number of items is reached:
+
+```typescript
+import { BufferedBatchWriter } from "mysql2-core"
+
+const users = [
+  { id: "user-001", username: "alice" },
+  { id: "user-002", username: "bob" },
+]
+
+const writer = new BufferedBatchWriter<User>(
+  pool,
+  "users",
+  userModel,
+  500, // buffer size; default is 1000
+)
+
+for (const user of users) {
+  await writer.write(user)
+}
+
+// Flush the remaining items after the loop.
+await writer.flush()
+```
+
+`write` returns `0` while the buffer is below its threshold. When the threshold is reached, it calls `flush()` and returns the batch's affected-row count. Call `flush()` at the end of the producer to persist any remaining items.
+
+An optional map function transforms each object before it is buffered. The buffer is cleared after a successful flush; when batch execution rejects, the current buffer is not cleared by the success handler.
+
+
+The default size is `1000`.
+
+The execution flow is:
+
+```text
+write()
+   │
+   ▼
+buffer
+   │
+   ├── buffer < size ──► wait
+   │
+   └── buffer >= size
+             │
+             ▼
+           flush()
+             │
+             ▼
+      buildToSaveBatch()
+             │
+             ▼
+        executeBatch()
+```
+
+The final buffered records must be flushed explicitly:
+
+```ts
+await writer.flush()
+```
+
+### `BatchWriter<T>`
+
+Writes an array of objects immediately as a batch:
+
+```typescript
+import { BatchWriter } from "mysql2-core"
+
+const users = [
+  { id: "user-001", username: "alice" },
+  { id: "user-002", username: "bob" },
+]
+
+const writer = new BatchWriter<User>(pool, "users", userModel)
+const affectedRows = await writer.write(users)
+```
+
+The objects are converted into multiple statements using `buildToSaveBatch()` and executed by the batch execution layer.
+
+An optional map function is applied to each object before statements are generated. An empty array returns `0`.
 
 ## Streaming export
 
@@ -827,10 +1262,6 @@ From `src/metadata.ts`:
 - `Attributes`
 
 ---
-
-## Scope of this README
-
-This README is based on the supplied `mysql2-core` source archive (`src/index.ts`, `src/build.ts`, `src/metadata.ts`) and its `package.json`. It describes behavior present in those files; it does not assume additional functionality from other `core-ts` packages or from generated files that were not included in the archive.
 
 ### Examples
 - [sql-modular-sample](https://github.com/source-code-template/sql-modular-sample): RESI API with express and MySQL
@@ -2086,14 +2517,14 @@ The result becomes:
 1 → one or more affected rows
 ```
 
-## `MySQLBatchWriter`
+## `BatchWriter`
 
-`MySQLBatchWriter<T>` writes an array of objects.
+`BatchWriter<T>` writes an array of objects.
 
 ```ts
-import { MySQLBatchWriter } from "mysql2-core"
+import { BatchWriter } from "mysql2-core"
 
-const writer = new MySQLBatchWriter(pool, "users", attributes)
+const writer = new BatchWriter(pool, "users", attributes)
 
 const count = await writer.write([
   {
@@ -2111,14 +2542,14 @@ const count = await writer.write([
 
 The objects are converted into multiple statements using `buildToSaveBatch()` and executed by the batch execution layer.
 
-## `MySQLStreamWriter`
+## `BufferedBatchWriter`
 
-`MySQLStreamWriter<T>` buffers objects and executes them when the configured buffer size is reached.
+`BufferedBatchWriter<T>` buffers objects and executes them when the configured buffer size is reached.
 
 ```ts
-import { MySQLStreamWriter } from "mysql2-core"
+import { BufferedBatchWriter } from "mysql2-core"
 
-const writer = new MySQLStreamWriter(pool, "users", attributes, 1000)
+const writer = new BufferedBatchWriter(pool, "users", attributes, 1000)
 
 for (const user of users) {
   await writer.write(user)
@@ -2398,8 +2829,8 @@ rollback()
 
 ```ts
 MySQLWriter<T>
-MySQLBatchWriter<T>
-MySQLStreamWriter<T>
+BatchWriter<T>
+BufferedBatchWriter<T>
 ```
 
 ## Health Check
@@ -2554,8 +2985,8 @@ It provides reusable abstractions for SQL execution, transactions, metadata-driv
 * Scalar and count execution interfaces
 * Generic `save()` and `saveBatch()` helpers
 * `MySQLWriter`
-* `MySQLBatchWriter`
-* `MySQLStreamWriter`
+* `BatchWriter`
+* `BufferedBatchWriter`
 * Custom SQL parameter builders for different SQL dialect conventions
 * JSON serialization support for object parameters
 * Duplicate-key error normalization
@@ -2857,12 +3288,12 @@ const writer = new MySQLWriter(
 )
 ```
 
-## MySQLBatchWriter
+## BatchWriter
 
-`MySQLBatchWriter<T>` accepts a collection of objects and writes them as one transactional batch.
+`BatchWriter<T>` accepts a collection of objects and writes them as one transactional batch.
 
 ```ts
-const writer = new MySQLBatchWriter(
+const writer = new BatchWriter(
   pool,
   "users",
   attributes,
@@ -2874,7 +3305,7 @@ await writer.write(users)
 A mapper can also be supplied:
 
 ```ts
-const writer = new MySQLBatchWriter(
+const writer = new BatchWriter(
   pool,
   "users",
   attributes,
@@ -2885,12 +3316,12 @@ const writer = new MySQLBatchWriter(
 )
 ```
 
-## MySQLStreamWriter
+## BufferedBatchWriter
 
-`MySQLStreamWriter<T>` accumulates objects until a configurable batch size is reached.
+`BufferedBatchWriter<T>` accumulates objects until a configurable batch size is reached.
 
 ```ts
-const writer = new MySQLStreamWriter(
+const writer = new BufferedBatchWriter(
   pool,
   "users",
   attributes,
@@ -3209,7 +3640,7 @@ await writer.write(users)
 # Batch Writer
 
 ```ts
-const writer = new MySQLBatchWriter(db)
+const writer = new BatchWriter(db)
 await writer.write(users)
 ```
 
@@ -3218,7 +3649,7 @@ await writer.write(users)
 # Stream Writer
 
 ```ts
-const writer = new MySQLStreamWriter(db)
+const writer = new BufferedBatchWriter(db)
 await writer.write(stream)
 ```
 
