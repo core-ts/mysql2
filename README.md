@@ -18,13 +18,18 @@ The library is intended to keep MySQL driver details behind a reusable database 
 - [Transactions](#transactions)
 - [Batch execution](#batch-execution)
 - [Metadata and SQL generation](#metadata-and-sql-generation)
-- [Result mapping and conversion](#result-mapping-and-conversion)
+- [Result mapping and boolean conversion](#result-mapping-and-boolean-conversion)
+- [Dynamic SQL Field Helpers](#dynamic-sql-field-helpers)
+- [Error Handling](#error-handling)
 - [Writers](#writers)
 - [Streaming export](#streaming-export)
 - [Health checks](#health-checks)
 - [Other utilities](#other-utilities)
 - [Configuration and behavior notes](#configuration-and-behavior-notes)
 - [Public API reference](#public-api-reference)
+- [Example](#example)
+- [Ecosystem](#ecosystem)
+- [License](#license)
 
 ## Design and responsibilities
 
@@ -110,6 +115,29 @@ function createUser(id: string, username: string): Promise<number> {
 
 The package exports its database contracts from `src/metadata.ts`.
 
+```text
+        Executor
+           │
+ ┌─────────┴─────────┐
+ │                   │
+DB              Transaction
+```
+
+The main design is based on three concepts:
+
+```text
+Executor
+   │
+   ├── DB
+   │    └── beginTransaction()
+   │
+   └── Transaction
+        ├── commit()
+        └── rollback()
+```
+
+This allows application code to depend on `DB` and `Transaction` rather than directly depending on `Pool` and `PoolConnection`.
+
 ### `Executor`
 
 An `Executor` represents an object that can run SQL statements:
@@ -130,14 +158,6 @@ export interface Executor {
 The `driver` value on the MySQL managers is `"mysql"`. `param(i)` returns `"?"`; the index is accepted to match the common contract, but MySQL uses the same placeholder for each parameter.
 
 ### `DB` and `Transaction`
-
-```text
-        Executor
-           │
- ┌─────────┴─────────┐
- │                   │
-DB              Transaction
-```
 
 `DB` extends `Executor` with `beginTransaction()`:
 
@@ -190,6 +210,106 @@ const affectedRows = await execute(
 ```
 
 `execute` uses `mysql2`'s `execute` method and resolves to `ResultSetHeader.affectedRows`.
+
+
+### `executeBatch`
+
+`executeBatch()` obtains a connection, runs the batch in a transaction, and releases the connection afterward.
+
+```ts
+import { executeBatch, Statement } from "mysql2-core"
+
+const statements: Statement[] = [
+  {
+    query: "insert into users(id, name) values (?, ?)",
+    params: [1, "Alice"]
+  },
+  {
+    query: "insert into users(id, name) values (?, ?)",
+    params: [2, "Bob"]
+  }
+]
+
+const count = await executeBatch(
+  pool,
+  statements
+)
+```
+
+Its lifecycle is:
+
+```text
+getConnection()
+      │
+      ▼
+beginTransaction()
+      │
+      ▼
+execute statements
+      │
+      ├── success ──► commit()
+      │
+      └── error ────► rollback()
+      │
+      ▼
+connection.release()
+```
+
+The connection is released even when execution fails.
+
+### `executeBatchConnectionTx`
+
+Use `executeBatchConnectionTx()` when the caller already owns a `PoolConnection` but wants the function to manage the transaction.
+
+```ts
+import { executeBatchConnectionTx, getConnection, Statement } from "mysql2-core"
+
+const statements: Statement[] = [
+  {
+    query: "insert into users(id, name) values (?, ?)",
+    params: [1, "Alice"]
+  },
+  {
+    query: "insert into users(id, name) values (?, ?)",
+    params: [2, "Bob"]
+  }
+]
+
+const connection = await getConnection(pool)
+
+await executeBatchConnectionTx(
+  connection,
+  statements
+)
+```
+
+### `executeBatchConnection`
+
+Use `executeBatchConnection()` when the caller owns both the connection and transaction lifecycle.
+
+```ts
+import { executeBatchConnection, getConnection, Statement } from "mysql2-core"
+
+const statements: Statement[] = [
+  {
+    query: "insert into users(id, name) values (?, ?)",
+    params: [1, "Alice"]
+  },
+  {
+    query: "insert into users(id, name) values (?, ?)",
+    params: [2, "Bob"]
+  }
+]
+
+const connection = await getConnection(pool)
+
+await executeBatchConnection(
+  connection,
+  statements
+)
+```
+
+This allows the statements to participate in an existing transaction.
 
 ### Query rows
 
@@ -563,6 +683,39 @@ This allows subsequent operations to depend on the first statement modifying at 
 
 ### `executeBatch`
 
+
+`executeBatch()` obtains a connection, runs the batch in a transaction, and releases the connection afterward.
+
+```ts
+import { executeBatch } from "mysql2-core"
+
+const count = await executeBatch(
+  pool,
+  statements
+)
+```
+
+Its lifecycle is:
+
+```text
+getConnection()
+      │
+      ▼
+beginTransaction()
+      │
+      ▼
+execute statements
+      │
+      ├── success ──► commit()
+      │
+      └── error ────► rollback()
+      │
+      ▼
+connection.release()
+```
+
+The connection is released even when execution fails.
+
 `executeBatch(pool, statements, requireFirstAffected?)` behaves as follows:
 
 - An empty or missing statement array returns `0`.
@@ -618,9 +771,20 @@ Anyway, `multipleStatements` depends on the configuration in ConnectionString. S
 Enable:
 
 ```ts
-import { resource } from "mysql2-core"
+import { createPool } from "mysql2"
+import { PoolManager, resource } from "mysql2-core"
+
+const pool = createPool({
+  host: "localhost",
+  database: "app",
+  user: "app_user",
+  password: "secret",
+  multipleStatements: true,
+})
 
 resource.multipleStatements = true
+
+const db = new PoolManager(pool)
 ```
 
 It gives you a simple deployment-level decision:
@@ -742,8 +906,224 @@ The implementation uses these `Attribute` properties:
 
 `metadata(attrs)` derives primary-key attributes, boolean attributes, non-ignored fields, a database-column-to-property map when needed, and the version property. It also sets each attribute's `name` property in place.
 
-### Build a save statement
+### SQL Generation
 
+#### Parameters
+
+The default parameter builder returns `?`:
+
+```ts
+import { param, params } from "mysql2-core"
+
+param(1)
+// ?
+
+params(3)
+// ["?", "?", "?"]
+```
+
+A custom parameter builder can be supplied:
+
+```ts
+const buildParam = (i: number) => `$${i}`
+```
+
+This allows SQL generation to use a different parameter syntax when necessary.
+
+### Statements
+
+The library represents generated SQL as:
+
+```ts
+interface Statement {
+  query: string
+  params?: any[]
+}
+```
+
+For example:
+
+```ts
+{
+  query: "insert into users(id,name)values(?,?)",
+  params: [1, "John"]
+}
+```
+
+
+#### Boolean Values
+
+Boolean values support both string and numeric representations.
+
+The default representation is:
+
+```text
+true  → "1"
+false → "0"
+```
+
+For example:
+
+```ts
+const attributes: Attributes = {
+  active: {
+    type: "boolean"
+  }
+}
+```
+
+The values are still passed through MySQL parameters.
+
+Custom string values are supported:
+
+```ts
+const attributes: Attributes = {
+  active: {
+    type: "boolean",
+    true: "Y",
+    false: "N"
+  }
+}
+```
+
+Numeric values are supported as well:
+
+```ts
+const attributes: Attributes = {
+  active: {
+    type: "boolean",
+    true: 1,
+    false: 0
+  }
+}
+```
+
+Thus `Attribute.true` and `Attribute.false` can be either `string` or `number`.
+
+#### Default Values
+
+An attribute can define a default value:
+
+```ts
+const attributes: Attributes = {
+  status: {
+    type: "string",
+    default: "active"
+  }
+}
+```
+
+When a value is not provided, the configured default can be used when constructing the insert statement.
+
+#### Version
+
+An attribute can be marked as a version field:
+
+```ts
+const attributes: Attributes = {
+  id: {
+    type: "integer",
+    key: true
+  },
+
+  name: {
+    type: "string"
+  },
+
+  version: {
+    type: "integer",
+    version: true
+  }
+}
+```
+
+When building a new record, the version field is initialized to `1`.
+
+The source provides version-field identification and initialization; it does not implement a complete optimistic-locking mechanism.
+
+#### Ignored Fields
+
+Use `ignored` to exclude a property from persistence:
+
+```ts
+const attributes: Attributes = {
+  id: {
+    type: "integer",
+    key: true
+  },
+
+  name: {
+    type: "string"
+  },
+
+  temporaryValue: {
+    ignored: true
+  }
+}
+```
+
+#### Insert and Update Controls
+
+##### `noinsert`
+
+Prevent an attribute from being included in an insert:
+
+```ts
+const attributes: Attributes = {
+  id: {
+    type: "integer",
+    key: true,
+    noinsert: true
+  }
+}
+```
+
+##### `noupdate`
+
+Prevent an attribute from being included in duplicate-key updates:
+
+```ts
+const attributes: Attributes = {
+  createdAt: {
+    type: "datetime",
+    noupdate: true
+  }
+}
+```
+
+#### Insert and Upsert
+
+`buildToSave()` generates an `INSERT` statement when no key attributes are defined.
+
+```sql
+insert into users(name,active) values (?,?)
+```
+
+When one or more attributes are marked with `key: true`, the generated statement uses MySQL's duplicate-key update syntax:
+
+```sql
+insert into users(id,name) values (?,?)
+on duplicate key update name = ?
+```
+
+For example:
+
+```ts
+const attributes: Attributes = {
+  id: {
+    type: "integer",
+    key: true
+  },
+
+  name: {
+    type: "string"
+  }
+}
+```
+
+This allows the same metadata to represent both insert and upsert behavior.
+
+### `buildToSave`
 `buildToSave` generates a MySQL statement from an object, table name, and metadata:
 
 ```typescript
@@ -804,22 +1184,30 @@ const affectedRows = await db.executeBatch(statements)
 The builders accept a custom `buildParam` callback, although the default MySQL implementation uses `?` placeholders.
 
 
-## Result mapping and conversion
+## Result mapping and boolean conversion
 
 ### Column-to-property mapping
 
 The package supports `StringMap`, a mapping from source column/key names to destination property names:
 
 ```typescript
-const columnMap = {
-  date_of_birth: "dateOfBirth",
-}
-
 const users = await db.query<User>(
-  "select id, username, date_of_birth from users",
+  "select user_id, user_name from users",
   [],
-  columnMap,
+  {
+    user_id: "id",
+    user_name: "name"
+  }
 )
+```
+
+The result becomes:
+
+```ts
+[
+  { id: 1, name: "Alice" },
+  { id: 2, name: "Bob" }
+]
 ```
 
 The `map` argument is passed through `handleResults`, which applies `mapArray` to the query result. `map`, `mapArray`, and `mapOne` are also exported as standalone helpers.
@@ -836,11 +1224,32 @@ const bools: Attribute[] = [
 ]
 
 const users = await db.query<User>(
-  "select id, active from users",
+  "select user_id, user_name, active from users",
   [],
-  undefined,
+  {
+    user_id: "id",
+    user_name: "name"
+  }
   bools,
 )
+```
+
+The raw data is:
+
+```ts
+[
+  { user_id: 1, user_name: "Alice", active: 1 },
+  { user_id: 2, user_name: "Bob", active: 1 }
+]
+```
+
+The result becomes:
+
+```ts
+[
+  { id: 1, name: "Alice", active: true },
+  { id: 2, name: "Bob", active: true }
+]
 ```
 
 For each configured field:
@@ -850,13 +1259,6 @@ For each configured field:
 - With a custom `true` value, the implementation compares the field value to that value using loose equality.
 
 The `false` metadata value is used by SQL generation when writing booleans; `handleBool` does not consult it when reading results.
-
-### Selecting and filtering fields
-
-- `getFields(fields, all?)` returns the requested fields, optionally filtered against an allowed list. When the input is empty or no requested field is allowed, it returns `undefined`.
-- `buildFields(fields, all?)` converts that result to a comma-separated list, or `"*"` when no fields remain.
-- `getMapField(name, map?)` returns the mapped field name when a string mapping exists; otherwise it returns the original name.
-- `formatData(nameColumn, data, map?)` converts a positional row array into an object using the field metadata.
 
 ### Other mapping helpers
 
@@ -869,6 +1271,125 @@ The `false` metadata value is used by SQL generation when writing booleans; `han
 - `select(table, attributes)`
 
 `buildMap` derives a lowercase database-column-to-property map from the supplied `Attributes`. `select` builds a basic `SELECT column1,column2 FROM table` statement from all configured attributes; it does not filter out attributes marked `ignored`.
+
+
+## Dynamic SQL Field Helpers
+
+### `getFields()`
+
+`getFields()` optionally filters a requested field list against an allowed list.
+
+```ts
+const fields = getFields(
+  ["id", "name", "invalid"],
+  ["id", "name", "email"]
+)
+```
+
+The resulting fields are:
+```text
+id
+name
+```
+
+### `buildFields()`
+
+`buildFields()` produces a comma-separated SQL field list.
+
+```ts
+const sqlFields = buildFields(
+  ["id", "name", "invalid"],
+  ["id", "name", "email"]
+)
+```
+
+Result:
+
+```text
+id,name
+```
+
+When no valid fields are available, `buildFields()` returns:
+
+```text
+*
+```
+
+Dynamic field names should still come from trusted or validated input because SQL parameters cannot be used for identifiers.
+
+```ts
+SELECT ${buildFields(fields, allowedFields)}
+FROM users
+```
+For example:
+```ts
+SELECT ${buildFields(["id", "name", "password", "status"], ["id", "name", "status"])}
+FROM users
+```
+
+returns:
+
+```ts
+SELECT id, name, status
+FROM users
+```
+
+### `getMapField()`
+
+`getMapField()` returns a mapped field name when a mapping exists:
+
+```ts
+const field = getMapField(
+  "user_id",
+  {
+    user_id: "id"
+  }
+)
+```
+
+Result:
+
+```text
+id
+```
+
+---
+
+## Error Handling
+
+Database errors are passed through `buildError()`.
+
+MySQL duplicate-key errors matching:
+
+```text
+errno = 1062
+code = ER_DUP_ENTRY
+```
+
+are additionally marked with:
+
+```ts
+error = "duplicate"
+```
+
+This allows application code to identify duplicate-key errors without depending entirely on the MySQL error code.
+
+Example:
+
+```ts
+try {
+  await db.execute(
+    "INSERT INTO users(email) VALUES (?)",
+    ["john@example.com"]
+  )
+} catch (err: any) {
+  if (err.error === "duplicate") {
+    // duplicate record
+  }
+
+  throw err
+}
+```
 
 ## Writers
 
@@ -960,8 +1481,8 @@ Buffers objects and flushes when the configured number of items is reached:
 import { BufferedBatchWriter } from "mysql2-core"
 
 const users = [
-  { id: "user-001", username: "alice" },
-  { id: "user-002", username: "bob" },
+  { id: 1, name: "alice", active: true },
+  { id: 2, name: "bob", active: true },
 ]
 
 const writer = new BufferedBatchWriter<User>(
@@ -1022,8 +1543,8 @@ Writes an array of objects immediately as a batch:
 import { BatchWriter } from "mysql2-core"
 
 const users = [
-  { id: "user-001", username: "alice" },
-  { id: "user-002", username: "bob" },
+  { id: 1, name: "alice", active: true },
+  { id: 2, name: "bob", active: true },
 ]
 
 const writer = new BatchWriter<User>(pool, "users", userModel)
@@ -1117,17 +1638,30 @@ When export finishes, `ExportService` calls `writer.end()` when available; other
 
 ```typescript
 import { MySQLChecker } from "mysql2-core"
-import { createPool } from "mysql2/promise"
+import { createPool } from "mysql2"
 
-const promisePool = createPool({
+const pool = createPool({
   host: "localhost",
   database: "app",
   user: "app_user",
   password: "secret",
 })
 
-const checker = new MySQLChecker(promisePool, "mysql", 4500)
+const checker = new MySQLChecker(pool.promise(), "mysql", 4500)
 const health = await checker.check()
+```
+
+Example response
+
+```json
+{
+  "status": "UP",
+  "details": {
+    "mysql": {
+      "status": "UP"
+    }
+  }
+}
 ```
 
 `check()` runs `SELECT 1` and returns an object containing:
@@ -1139,6 +1673,14 @@ const health = await checker.check()
 - `error`: on failure, an object containing the error `message` and `code`.
 
 The timeout defaults to `4500` milliseconds. The checker races the query against a timeout Promise; it does not cancel the underlying query when the timeout wins.
+
+
+Perfect for
+
+- Kubernetes
+- Docker
+- Load Balancers
+- Monitoring
 
 ## Other utilities
 
@@ -1263,12 +1805,92 @@ From `src/metadata.ts`:
 
 ---
 
-### Examples
+## Example
+
+A simple repository-style implementation can be built on top of `DB`:
+
+```ts
+import { DB } from "mysql2-core"
+
+export interface User {
+  id: number
+  name: string
+  active: boolean
+}
+
+export class UserRepository {
+  constructor(private readonly db: DB) {}
+
+  findById(id: number): Promise<User | null> {
+    return this.db.queryOne<User>(
+      "SELECT id, name, active FROM users WHERE id = ?",
+      [id],
+      undefined,
+      [
+        {
+          name: "active"
+        }
+      ]
+    )
+  }
+  countActive(): Promise<number> {
+    return this.db.count(
+      "SELECT COUNT(*) FROM users WHERE active = ?",
+      [1]
+    )
+  }
+  createUser(user: User): Promise<number> {
+    return this.db.execute(
+      "insert into users (id, name, active) values (?, ?, ?)",
+      [user.id, user.name, user.active ? 1 : 0]
+    )
+  }
+  updateName(id: number, name: string): Promise<number> {
+    return this.db.execute(
+      "UPDATE users SET name = ? WHERE id = ?",
+      [name, id]
+    )
+  }
+}
+```
+
+### Other examples
 - [sql-modular-sample](https://github.com/source-code-template/sql-modular-sample): RESI API with express and MySQL
 - [mysql-export-csv-sample](https://github.com/typescript-sample/mysql-export-csv-sample): A batch job to export data from MySQL to a CSV file
 - [mysql-export-sample](https://github.com/typescript-sample/mysql-export-sample): A batch job to export data from MySQL to a fixed-length file
 - [import-csv-sample](https://github.com/typescript-sample/import-csv-sample): A batch job to import data into MySQL from a CSV file
 - [import-sample](https://github.com/typescript-sample/import-sample): A batch job to import data into MySQL from a fixed-length file
+
+
+## Ecosystem
+[`mysql2-core`](https://www.npmjs.com/package/mysql2-core) can work with [`sql-core`](https://www.npmjs.com/package/sql-core) and [`query-mappers`](https://www.npmjs.com/package/query-mappers). They separate responsibilities into independent layers.
+
+* SQL generation belongs to [`sql-core`](https://www.npmjs.com/package/sql-core)
+* Object mapping belongs to [`query-mappers`](https://www.npmjs.com/package/query-mappers)
+* MySQL execution belongs to [`mysql2-core`](https://www.npmjs.com/package/mysql2-core)
+
+This architecture keeps applications lightweight, modular, and easy to maintain.
+
+```text
+ Application
+      │
+      ▼
+ Repository (sql-core)
+      │
+      ▼
+ mysql2-core
+      │
+      ▼
+    MySQL
+```
+
+### Responsibilities
+
+| Package                                                        | Responsibility                                                      |
+|----------------------------------------------------------------|---------------------------------------------------------------------|
+| [`mysql2-core`](https://www.npmjs.com/package/mysql2-core)     | MySQL execution, repositories, writers, streaming, health checks    |
+| [`sql-core`](https://www.npmjs.com/package/sql-core)           | Database-independent repositories, CRUD, SQL builders, transactions |
+| [`query-mappers`](https://www.npmjs.com/package/query-mappers) | Maps database rows to TypeScript models                             |
 
 ## License
 
@@ -1813,14 +2435,8 @@ The result becomes:
 
 ```ts
 [
-  {
-    id: 1,
-    name: "Alice"
-  },
-  {
-    id: 2,
-    name: "Bob"
-  }
+  { id: 1, name: "Alice" },
+  { id: 2, name: "Bob" }
 ]
 ```
 
@@ -2284,13 +2900,14 @@ For example:
 `buildToSave()` generates an `INSERT` statement when no key attributes are defined.
 
 ```sql
-insert into users(name,active)values(?,?)
+insert into users(name,active) values (?,?)
 ```
 
 When one or more attributes are marked with `key: true`, the generated statement uses MySQL's duplicate-key update syntax:
 
 ```sql
-insert into users(id,name)values(?,?) on duplicate key update name=?
+insert into users(id,name) values (?,?)
+on duplicate key update name = ?
 ```
 
 For example:
@@ -2527,16 +3144,8 @@ import { BatchWriter } from "mysql2-core"
 const writer = new BatchWriter(pool, "users", attributes)
 
 const count = await writer.write([
-  {
-    id: 1,
-    name: "John",
-    active: true
-  },
-  {
-    id: 2,
-    name: "Jane",
-    active: true
-  }
+  { id: 1, name: "John", active: true },
+  { id: 2, name: "Jane", active: true }
 ])
 ```
 
@@ -3395,7 +4004,7 @@ MySQL affected-row counts should be interpreted according to MySQL semantics. In
 
 ## License
 
-MIT2
+MIT
 
 
 # mysql2-core
