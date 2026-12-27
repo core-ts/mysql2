@@ -12,15 +12,15 @@ The library is intended to keep MySQL driver details behind a reusable database 
 - [Installation](#installation)
 - [Quick start](#quick-start)
 - [Database interfaces](#database-interfaces)
-- [Executing SQL](#executing-sql)
 - [Pool and connection management](#pool-and-connection-management)
 - [PoolManager](#poolmanager)
 - [Transactions](#transactions)
 - [Batch execution](#batch-execution)
-- [Metadata and SQL generation](#metadata-and-sql-generation)
 - [Result mapping and boolean conversion](#result-mapping-and-boolean-conversion)
-- [Dynamic SQL Field Helpers](#dynamic-sql-field-helpers)
 - [Error Handling](#error-handling)
+- [Executing SQL](#executing-sql)
+- [Dynamic SQL Field Helpers](#dynamic-sql-field-helpers)
+- [Metadata and SQL generation](#metadata-and-sql-generation)
 - [Writers](#writers)
 - [Streaming export](#streaming-export)
 - [Health checks](#health-checks)
@@ -192,200 +192,6 @@ export interface StringMap {
 ```
 
 The `Attribute` and `Attributes` interfaces describe property-to-column metadata and are used by the SQL builders, writers, boolean conversion, and export mapping.
-
-## Executing SQL
-
-The package exports standalone functions that accept either a `Pool` or a `PoolConnection` where applicable.
-
-### Execute a statement
-
-```typescript
-import { execute } from "mysql2-core"
-
-const affectedRows = await execute(
-  pool,
-  "update users set username = ? where id = ?",
-  ["Alice", "user-001"],
-)
-```
-
-`execute` uses `mysql2`'s `execute` method and resolves to `ResultSetHeader.affectedRows`.
-
-
-### `executeBatch`
-
-`executeBatch()` obtains a connection, runs the batch in a transaction, and releases the connection afterward.
-
-```ts
-import { executeBatch, Statement } from "mysql2-core"
-
-const statements: Statement[] = [
-  {
-    query: "insert into users(id, name) values (?, ?)",
-    params: [1, "Alice"]
-  },
-  {
-    query: "insert into users(id, name) values (?, ?)",
-    params: [2, "Bob"]
-  }
-]
-
-const count = await executeBatch(
-  pool,
-  statements
-)
-```
-
-Its lifecycle is:
-
-```text
-getConnection()
-      │
-      ▼
-beginTransaction()
-      │
-      ▼
-execute statements
-      │
-      ├── success ──► commit()
-      │
-      └── error ────► rollback()
-      │
-      ▼
-connection.release()
-```
-
-The connection is released even when execution fails.
-
-### `executeBatchConnectionTx`
-
-Use `executeBatchConnectionTx()` when the caller already owns a `PoolConnection` but wants the function to manage the transaction.
-
-```ts
-import { executeBatchConnectionTx, getConnection, Statement } from "mysql2-core"
-
-const statements: Statement[] = [
-  {
-    query: "insert into users(id, name) values (?, ?)",
-    params: [1, "Alice"]
-  },
-  {
-    query: "insert into users(id, name) values (?, ?)",
-    params: [2, "Bob"]
-  }
-]
-
-const connection = await getConnection(pool)
-
-await executeBatchConnectionTx(
-  connection,
-  statements
-)
-```
-
-### `executeBatchConnection`
-
-Use `executeBatchConnection()` when the caller owns both the connection and transaction lifecycle.
-
-```ts
-import { executeBatchConnection, getConnection, Statement } from "mysql2-core"
-
-const statements: Statement[] = [
-  {
-    query: "insert into users(id, name) values (?, ?)",
-    params: [1, "Alice"]
-  },
-  {
-    query: "insert into users(id, name) values (?, ?)",
-    params: [2, "Bob"]
-  }
-]
-
-const connection = await getConnection(pool)
-
-await executeBatchConnection(
-  connection,
-  statements
-)
-```
-
-This allows the statements to participate in an existing transaction.
-
-### Query rows
-
-```typescript
-import { query, queryOne, executeScalar, count } from "mysql2-core"
-
-const users = await query<User>(pool, "select id, username from users")
-const user = await queryOne<User>(pool, "select id, username from users where id = ?", [id])
-const total = await count(pool, "select count(*) as total from users")
-const firstValue = await executeScalar<string>(pool, "select username from users where id = ?", [id])
-```
-
-- `query` resolves to an array (including an empty array when there are no rows).
-- `queryOne` returns the first result or `null`.
-- `executeScalar` returns the first property value of the first row or `null`.
-- `count` converts a `null` scalar result to `0`.
-
-### Connection and Transaction helpers
-
-The library exposes transaction helpers:
-
-```ts
-import { beginTransaction, commit, rollback } from "mysql2-core"
-```
-
-Example:
-
-```ts
-const connection = await getConnection(pool)
-
-try {
-  await beginTransaction(connection)
-
-  await execute(
-    connection,
-    "insert into users(name) values(?)",
-    ["John"]
-  )
-
-  await commit(connection) // release connection inside commit
-} catch (err) {
-  await rollback(connection) // release connection inside rollback
-  throw err
-}
-```
-
-### Parameter normalization
-
-`toArray(args)` normalizes query parameters before passing them to `mysql2`:
-
-- Missing arguments become an empty array.
-- `undefined` and `null` values become `null`.
-- `Date` objects are kept as dates.
-- Other object values are kept as objects by default.
-- When `resource.string` is enabled, non-Date object values are converted with `JSON.stringify`.
-
-`resource` is a class with static flags:
-
-```typescript
-import { resource } from "mysql2-core"
-
-resource.string = true
-```
-
-For example:
-
-```ts
-await db.execute(
-  "INSERT INTO documents(data) VALUES (?)",
-  [{ name: "John", age: 30 }]
-)
-```
-
-With `resource.string = true`, the object is serialized using `JSON.stringify()`.
-
-This is a process-wide setting. Enable it only when the application expects object parameters to be stored as JSON strings.
 
 ## Pool and connection management
 
@@ -846,6 +652,94 @@ Each statement is terminated with a semicolon when necessary, and parameters are
 For errors returned by `execute` and the combined multi-statement execution path, MySQL duplicate-entry errors (`errno === 1062` and `code === "ER_DUP_ENTRY"`) are augmented with `error = "duplicate"`. The query helpers do not apply this transformation.
 
 
+## Result mapping and boolean conversion
+
+### Column-to-property mapping
+
+The package supports `StringMap`, a mapping from source column/key names to destination property names:
+
+```typescript
+const users = await db.query<User>(
+  "select user_id, user_name from users",
+  [],
+  {
+    user_id: "id",
+    user_name: "name"
+  }
+)
+```
+
+The result becomes:
+
+```ts
+[
+  { id: 1, name: "Alice" },
+  { id: 2, name: "Bob" }
+]
+```
+
+The `map` argument is passed through `handleResults`, which applies `mapArray` to the query result. `map`, `mapArray`, and `mapOne` are also exported as standalone helpers.
+
+### Boolean conversion
+
+Pass boolean attribute metadata to `query` or `queryOne`:
+
+```typescript
+import { Attribute } from "mysql2-core"
+
+const bools: Attribute[] = [
+  { name: "active", type: "boolean", true: 1 },
+]
+
+const users = await db.query<User>(
+  "select user_id, user_name, active from users",
+  [],
+  {
+    user_id: "id",
+    user_name: "name"
+  }
+  bools,
+)
+```
+
+The raw data is:
+
+```ts
+[
+  { user_id: 1, user_name: "Alice", active: 1 },
+  { user_id: 2, user_name: "Bob", active: 1 }
+]
+```
+
+The result becomes:
+
+```ts
+[
+  { id: 1, name: "Alice", active: true },
+  { id: 2, name: "Bob", active: true }
+]
+```
+
+For each configured field:
+
+- Existing boolean values and `null`/`undefined` are left unchanged.
+- Without a custom `true` value, `"1"`, `"T"`, `"Y"`, `"true"`, and `"on"` are converted to `true`; other non-null values become `false`.
+- With a custom `true` value, the implementation compares the field value to that value using loose equality.
+
+The `false` metadata value is used by SQL generation when writing booleans; `handleBool` does not consult it when reading results.
+
+### Other mapping helpers
+
+- `handleResults(rows, map?, bools?)`
+- `handleBool(objects, bools)`
+- `map(object, map?)`
+- `mapArray(results, map?)`
+- `mapOne(result, map?)`
+- `buildMap(attributes)`
+- `select(table, attributes)`
+
+`buildMap` derives a lowercase database-column-to-property map from the supplied `Attributes`. `select` builds a basic `SELECT column1,column2 FROM table` statement from all configured attributes; it does not filter out attributes marked `ignored`.
+
 ## Metadata and SQL generation
 
 The package exports the metadata types and SQL builders from `src/metadata.ts` and `src/build.ts`.
@@ -1183,95 +1077,235 @@ const affectedRows = await db.executeBatch(statements)
 
 The builders accept a custom `buildParam` callback, although the default MySQL implementation uses `?` placeholders.
 
+## Error Handling
 
-## Result mapping and boolean conversion
+Database errors are passed through `buildError()`.
 
-### Column-to-property mapping
+MySQL duplicate-key errors matching:
 
-The package supports `StringMap`, a mapping from source column/key names to destination property names:
+```text
+errno = 1062
+code = ER_DUP_ENTRY
+```
+
+are additionally marked with:
+
+```ts
+error = "duplicate"
+```
+
+This allows application code to identify duplicate-key errors without depending entirely on the MySQL error code.
+
+Example:
+
+```ts
+try {
+  await db.execute(
+    "INSERT INTO users(email) VALUES (?)",
+    ["john@example.com"]
+  )
+} catch (err: any) {
+  if (err.error === "duplicate") {
+    // duplicate record
+  }
+
+  throw err
+}
+```
+
+## Executing SQL
+
+The package exports standalone functions that accept either a `Pool` or a `PoolConnection` where applicable.
+
+### Execute a statement
 
 ```typescript
-const users = await db.query<User>(
-  "select user_id, user_name from users",
-  [],
-  {
-    user_id: "id",
-    user_name: "name"
-  }
+import { execute } from "mysql2-core"
+
+const affectedRows = await execute(
+  pool,
+  "update users set username = ? where id = ?",
+  ["Alice", 1],
 )
 ```
 
-The result becomes:
+`execute` uses `mysql2`'s `execute` method and resolves to `ResultSetHeader.affectedRows`.
+
+
+### `executeBatch`
+
+`executeBatch()` obtains a connection, runs the batch in a transaction, and releases the connection afterward.
 
 ```ts
-[
-  { id: 1, name: "Alice" },
-  { id: 2, name: "Bob" }
-]
-```
+import { executeBatch, Statement } from "mysql2-core"
 
-The `map` argument is passed through `handleResults`, which applies `mapArray` to the query result. `map`, `mapArray`, and `mapOne` are also exported as standalone helpers.
-
-### Boolean conversion
-
-Pass boolean attribute metadata to `query` or `queryOne`:
-
-```typescript
-import { Attribute } from "mysql2-core"
-
-const bools: Attribute[] = [
-  { name: "active", type: "boolean", true: 1 },
-]
-
-const users = await db.query<User>(
-  "select user_id, user_name, active from users",
-  [],
+const statements: Statement[] = [
   {
-    user_id: "id",
-    user_name: "name"
+    query: "insert into users(id, name) values (?, ?)",
+    params: [1, "Alice"]
+  },
+  {
+    query: "insert into users(id, name) values (?, ?)",
+    params: [2, "Bob"]
   }
-  bools,
+]
+
+const count = await executeBatch(
+  pool,
+  statements
 )
 ```
 
-The raw data is:
+Its lifecycle is:
 
-```ts
-[
-  { user_id: 1, user_name: "Alice", active: 1 },
-  { user_id: 2, user_name: "Bob", active: 1 }
-]
+```text
+getConnection()
+      │
+      ▼
+beginTransaction()
+      │
+      ▼
+execute statements
+      │
+      ├── success ──► commit()
+      │
+      └── error ────► rollback()
+      │
+      ▼
+connection.release()
 ```
 
-The result becomes:
+The connection is released even when execution fails.
+
+### `executeBatchConnectionTx`
+
+Use `executeBatchConnectionTx()` when the caller already owns a `PoolConnection` but wants the function to manage the transaction.
 
 ```ts
-[
-  { id: 1, name: "Alice", active: true },
-  { id: 2, name: "Bob", active: true }
+import { executeBatchConnectionTx, getConnection, Statement } from "mysql2-core"
+
+const statements: Statement[] = [
+  {
+    query: "insert into users(id, name) values (?, ?)",
+    params: [1, "Alice"]
+  },
+  {
+    query: "insert into users(id, name) values (?, ?)",
+    params: [2, "Bob"]
+  }
 ]
+
+const connection = await getConnection(pool)
+
+await executeBatchConnectionTx(
+  connection,
+  statements
+)
 ```
 
-For each configured field:
+### `executeBatchConnection`
 
-- Existing boolean values and `null`/`undefined` are left unchanged.
-- Without a custom `true` value, `"1"`, `"T"`, `"Y"`, `"true"`, and `"on"` are converted to `true`; other non-null values become `false`.
-- With a custom `true` value, the implementation compares the field value to that value using loose equality.
+Use `executeBatchConnection()` when the caller owns both the connection and transaction lifecycle.
 
-The `false` metadata value is used by SQL generation when writing booleans; `handleBool` does not consult it when reading results.
+```ts
+import { executeBatchConnection, getConnection, Statement } from "mysql2-core"
 
-### Other mapping helpers
+const statements: Statement[] = [
+  {
+    query: "insert into users(id, name) values (?, ?)",
+    params: [1, "Alice"]
+  },
+  {
+    query: "insert into users(id, name) values (?, ?)",
+    params: [2, "Bob"]
+  }
+]
 
-- `handleResults(rows, map?, bools?)`
-- `handleBool(objects, bools)`
-- `map(object, map?)`
-- `mapArray(results, map?)`
-- `mapOne(result, map?)`
-- `buildMap(attributes)`
-- `select(table, attributes)`
+const connection = await getConnection(pool)
 
-`buildMap` derives a lowercase database-column-to-property map from the supplied `Attributes`. `select` builds a basic `SELECT column1,column2 FROM table` statement from all configured attributes; it does not filter out attributes marked `ignored`.
+await executeBatchConnection(
+  connection,
+  statements
+)
+```
 
+This allows the statements to participate in an existing transaction.
+
+### Query rows
+
+```typescript
+import { query, queryOne, executeScalar, count } from "mysql2-core"
+
+const users = await query<User>(pool, "select id, username from users")
+const user = await queryOne<User>(pool, "select id, username from users where id = ?", [id])
+const total = await count(pool, "select count(*) as total from users")
+const firstValue = await executeScalar<string>(pool, "select username from users where id = ?", [id])
+```
+
+- `query` resolves to an array (including an empty array when there are no rows).
+- `queryOne` returns the first result or `null`.
+- `executeScalar` returns the first property value of the first row or `null`.
+- `count` converts a `null` scalar result to `0`.
+
+### Connection and Transaction helpers
+
+The library exposes transaction helpers:
+
+```ts
+import { beginTransaction, commit, rollback } from "mysql2-core"
+```
+
+Example:
+
+```ts
+const connection = await getConnection(pool)
+
+try {
+  await beginTransaction(connection)
+
+  await execute(
+    connection,
+    "insert into users(id, name) values(?, ?)",
+    [1, "John"]
+  )
+
+  await commit(connection) // release connection inside commit
+} catch (err) {
+  await rollback(connection) // release connection inside rollback
+  throw err
+}
+```
+
+### Parameter normalization
+
+`toArray(args)` normalizes query parameters before passing them to `mysql2`:
+
+- Missing arguments become an empty array.
+- `undefined` and `null` values become `null`.
+- `Date` objects are kept as dates.
+- Other object values are kept as objects by default.
+- When `resource.string` is enabled, non-Date object values are converted with `JSON.stringify`.
+
+`resource` is a class with static flags:
+
+```typescript
+import { resource } from "mysql2-core"
+
+resource.string = true
+```
+
+For example:
+
+```ts
+await db.execute(
+  "INSERT INTO documents(data) VALUES (?)",
+  [{ name: "John", age: 30 }]
+)
+```
+
+With `resource.string = true`, the object is serialized using `JSON.stringify()`.
+
+This is a process-wide setting. Enable it only when the application expects object parameters to be stored as JSON strings.
 
 ## Dynamic SQL Field Helpers
 
@@ -1354,42 +1388,6 @@ id
 ```
 
 ---
-
-## Error Handling
-
-Database errors are passed through `buildError()`.
-
-MySQL duplicate-key errors matching:
-
-```text
-errno = 1062
-code = ER_DUP_ENTRY
-```
-
-are additionally marked with:
-
-```ts
-error = "duplicate"
-```
-
-This allows application code to identify duplicate-key errors without depending entirely on the MySQL error code.
-
-Example:
-
-```ts
-try {
-  await db.execute(
-    "INSERT INTO users(email) VALUES (?)",
-    ["john@example.com"]
-  )
-} catch (err: any) {
-  if (err.error === "duplicate") {
-    // duplicate record
-  }
-
-  throw err
-}
-```
 
 ## Writers
 
